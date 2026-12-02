@@ -1,0 +1,665 @@
+あなたはシニアフロントエンド＆PWAエンジニアです。
+以下の仕様に基づき、Androidアプリ「有給手帳」とデザイン・画面レイアウト・ボタン配置・文言・計算ロジック・全テーマ演出・カスタム壁紙機能・JSONバックアップ互換性を100%同一に再現した「iPhone向けWebアプリ（PWA）」を構築してください。
+
+================================================================================
+1. iPhone向けPWA 基本要件・技術指針
+================================================================================
+- アプリ名: 「有給手帳」
+- 対象環境: iPhone（iOS Safari / 「ホーム画面に追加」によるスタンドアロンPWA起動）
+- 動作形態: 完全ローカル動作・ログイン不要・オフライン完全対応（Service Worker + Web App Manifest）
+- iOS/PWAメタ設定:
+  - <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  - <meta name="apple-mobile-web-app-capable" content="yes">
+  - <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  - <meta name="apple-mobile-web-app-title" content="有給手帳">
+  - apple-touch-icon (180x180) および manifest.json (192x192 / 512x512, display: "standalone")
+  - 上下左右のセーフエリア（env(safe-area-inset-top/bottom/left/right)）をヘッダ・下部タブバー・オーバーレイで適切に考慮すること。
+- データ永続化:
+  - IndexedDB（推奨：容量制限が大きく画像壁紙も保存可能）または localStorage + IndexedDB併用で設定・履歴・カスタム壁紙画像を端末内に永続保存する。
+  - iOS Safariでの入力ズーム防止のためフォーム入力は16px相当または適切なフォントサイズ設計としつつ、見た目のサイズ・余白・比率は本仕様通り再現する。
+  - すべての数値（時刻・残数・日付・控除時間・件数）に `font-variant-numeric: tabular-nums` を適用する。
+  - すべてのタップ可能要素は最小48px×48px（またはmin-height: 48px）のタッチターゲットを確保する。
+- フォント:
+  - 基本フォント: Plus Jakarta Sans + 日本語システムサンセリフ（-apple-system, BlinkMacSystemFont, "Hiragino Sans", sans-serif）
+  - FFドット時代（FF1〜FF6）は等幅フォント（ui-monospace, Menlo, monospace）
+  - FF9 / FF12 / FF16 はセリフ/明朝系（"Hiragino Mincho ProN", "Yu Mincho", serif）
+  - エヴァンゲリオン風は凝縮・極太・狭い字間（letter-spacing: -0.04em 〜 -0.02em、font-weight: 800〜900）
+
+================================================================================
+2. データモデル・初期値・レコード区分
+================================================================================
+■ 設定データ（Settings、単一レコード id = 1）
+- remainingFullDays: number (初期値 0)      // 1日有給 残日数
+- remaining35Count: number (初期値 0)       // 3.5H有給 残り回数
+- remaining45Count: number (初期値 0)       // 4.5H有給 残り回数
+- renewMonth: number (初期値 4)             // 自動更新月 (1..12)
+- renewDay: number (初期値 1)               // 自動更新日 (1..31)
+- renewGrantFullDays: number (初期値 20)    // 更新時付与：1日（+〇日）
+- renewGrant35Count: number (初期値 0)      // 更新時付与：3.5H（+〇回）
+- renewGrant45Count: number (初期値 0)      // 更新時付与：4.5H（+〇回）
+- lastAutoRenewYear: number (初期値 現在年) // 自動更新済みの最新年
+- themeStyle: string (初期値 "STANDARD")    // テーマID
+- ffEdition: string (初期値 "FF7_REMAKE")   // FF作品ID
+- useCustomWallpaper: boolean (初期値 false)// カスタム壁紙ON/OFF
+- wallpaperDarkness: number (初期値 0.45)   // 背景の暗さ (0.0 .. 0.8)
+- wallpaperUpdatedAt: number (初期値 0)     // 壁紙更新タイムスタンプ(ms)
+※カスタム壁紙画像自体は別ストア（IndexedDBのBlob/DataURL等）に保存（最大長辺1920pxへリサイズ、JPEG品質0.88相当で軽量保存）。
+
+■ 履歴データ（History、並び順: recordDate DESC, createdAt DESC, id DESC）
+- id: number (自動採番)
+- recordDate: string ("YYYY-MM-DD" ISO形式)
+- recordTime: string (初期値 "" / "HH:mm"、開始・出た・出社・退社時刻)
+- endTime: string (初期値 "" / "HH:mm"、ペア成立時の戻った時刻)
+- deductionMinutes: number (初期値 0、不就労控除の正味分数)
+- type: string (LeaveRecordType名)
+- deltaFullDays: number (初期値 0)
+- delta35Count: number (初期値 0)
+- delta45Count: number (初期値 0)
+- memo: string (初期値 "")
+- createdAt: number (Unix epoch ms)
+
+■ 履歴区分 Enum（LeaveRecordType）
+1. FULL_DAY: label="1日有給", shortBadge="1日", 有給消費=true, 勤怠記録=false
+2. HOURS_3_5: label="3.5H", shortBadge="3.5H", 有給消費=true, 勤怠記録=false
+3. HOURS_4_5: label="4.5H", shortBadge="4.5H", 有給消費=true, 勤怠記録=false
+4. EARLY_LEAVE: label="早退", shortBadge="早退", 有給消費=false, 勤怠記録=true
+5. LATE: label="遅刻", shortBadge="遅刻", 有給消費=false, 勤怠記録=true
+6. ABSENCE: label="欠勤", shortBadge="欠勤", 有給消費=false, 勤怠記録=true
+7. AUTO_RENEWAL: label="自動更新", shortBadge="自動更新", 自動更新=true
+8. OUTING_OUT: label="外出（出た）", shortBadge="外出・出た"
+9. OUTING_RETURN: label="外出（戻った）", shortBadge="外出・戻った"
+10. OUTING_PAIRED: label="外出", shortBadge="外出"
+※外出系判定 (isOutingType): OUTING_OUT, OUTING_RETURN, OUTING_PAIRED
+※時刻編集対象 (supportsTimeEdit): isOutingType, LATE, EARLY_LEAVE（ただし現在は全履歴に編集ボタンを表示）
+
+================================================================================
+3. 業務ロジック（完全一致必須）
+================================================================================
+■ 3-1. 有給3枠の消化＆1日枠崩し自動繰り越しルール
+登録時に現在の settings から差分 (dFull, d35, d45) を計算し、remaining = max(0, remaining + delta) で更新、履歴にも各deltaを保存する。
+
+1) FULL_DAY（「1日」）使用時:
+   ① remainingFullDays >= 1 の場合: dFull = -1, d35 = 0, d45 = 0
+   ② remainingFullDays == 0 かつ remaining35Count >= 1 かつ remaining45Count >= 1 の場合:
+      dFull = 0, d35 = -1, d45 = -1
+   ③ どちらも満たせない場合: 登録中止しエラー通知
+      「残数不足のため「1日」を使用できません（1日枠、または3.5Hと4.5Hの両方が1回以上必要です）」
+
+2) HOURS_3_5（「3.5H」）使用時:
+   ① remaining35Count >= 1 の場合: dFull = 0, d35 = -1, d45 = 0
+   ② remaining35Count == 0 かつ remainingFullDays >= 1 の場合（1日枠を崩す）:
+      dFull = -1, d35 = 0, d45 = +1
+   ③ どちらも満たせない場合: 登録中止しエラー通知
+      「残数不足のため「3.5H」を使用できません（3.5H枠、または1日枠が1回以上必要です）」
+
+3) HOURS_4_5（「4.5H」）使用時:
+   ① remaining45Count >= 1 の場合: dFull = 0, d35 = 0, d45 = -1
+   ② remaining45Count == 0 かつ remainingFullDays >= 1 の場合（1日枠を崩す）:
+      dFull = -1, d35 = +1, d45 = 0
+   ③ どちらも満たせない場合: 登録中止しエラー通知
+      「残数不足のため「4.5H」を使用できません（4.5H枠、または1日枠が1回以上必要です）」
+
+■ 3-2. 履歴削除時の逆算復元ルール
+削除時: 該当履歴に記録された delta をそのまま逆算適用する。
+- remainingFullDays = max(0, remainingFullDays - entry.deltaFullDays)
+- remaining35Count = max(0, remaining35Count - entry.delta35Count)
+- remaining45Count = max(0, remaining45Count - entry.delta45Count)
+（例：1日枠を崩して3.5Hを使った記録を削除すると、1日枠が+1日戻り、自動追加された4.5Hが-1回（最小0）差し引かれる）
+
+■ 3-3. 履歴の編集ルール（日付・区分・時刻・メモ）
+- 対象履歴 oldType が AUTO_RENEWAL の場合、区分は変更不可（日付・メモのみ変更、メモが空なら元のメモ維持）。
+- 同一区分グループ判定:
+  isSameCategoryGroup = (oldType == newType) || (oldType.isOutingType && newType.isOutingType)
+- 区分グループが変わった場合（!isSameCategoryGroup && oldType != AUTO_RENEWAL）:
+  1. まず現在の残数から元のdeltaを逆算して仮ベース残数を作る:
+     baseFull = max(0, remainingFullDays - existing.deltaFullDays)
+     base35 = max(0, remaining35Count - existing.delta35Count)
+     base45 = max(0, remaining45Count - existing.delta45Count)
+  2. baseFull / base35 / base45 に対して newType の消化ルールを適用し新deltaを求める。
+     もし残数不足ならエラーを出して更新を中断（元の状態は変わらない）:
+     - FULL_DAY: 「残数不足のため「1日」へ変更できません（1日枠、または3.5Hと4.5Hの両方が1回以上必要です）」
+     - HOURS_3_5: 「残数不足のため「3.5H」へ変更できません（3.5H枠、または1日枠が1回以上必要です）」
+     - HOURS_4_5: 「残数不足のため「4.5H」へ変更できません（4.5H枠、または1日枠が1回以上必要です）」
+  3. settings を (base + newDelta)（最小0）に更新し、履歴のdeltaも新deltaへ上書きする。
+- 外出系編集時のタイプ自動解決:
+  - newStartTime（出た）と newEndTime（戻った）の両方あり → OUTING_PAIRED（recordTime=start, endTime=end, deduction計算）
+  - newStartTime のみあり → OUTING_OUT（recordTime=start, endTime="", deduction=0）
+  - newEndTime のみあり → OUTING_RETURN（recordTime=end, endTime="", deduction=0）
+  - 外出で両時刻が入っている場合は endTime > startTime 必須（違反時「戻った時刻は出た時刻より後の時刻を指定してください」）。
+- 遅刻編集: recordTime=newStartTime, endTime="", deduction=calculateLateDeduction(newStartTime)
+- 早退編集: recordTime=newStartTime, endTime="", deduction=calculateEarlyLeaveDeduction(newStartTime)
+- その他（有給・欠勤）: recordTime="", endTime="", deduction=0
+
+■ 3-4. 勤怠時刻・30分刻み丸め・休憩除外計算エンジン
+- 定時: 始業 08:30 (510分) 〜 終業 17:30 (1050分)
+- 除外休憩時間帯:
+  - 休憩1: 12:00 (720分) 〜 12:50 (770分) [50分]
+  - 休憩2: 14:50 (890分) 〜 15:00 (900分) [10分]
+- 30分刻み丸め関数:
+  - floorTo30(min) = Math.floor(Math.max(0, min) / 30) * 30
+  - ceilTo30(min) = Math.floor((Math.max(0, min) + 29) / 30) * 30
+- 正味控除計算 calculateNetDeductionMinutes(rawStartMin, rawEndMin):
+  - start = floorTo30(rawStartMin)
+  - end = ceilTo30(rawEndMin)
+  - if (end <= start) return 0
+  - rawDuration = end - start
+  - overlap1 = Math.max(0, Math.min(end, 770) - Math.max(start, 720))
+  - overlap2 = Math.max(0, Math.min(end, 900) - Math.max(start, 890))
+  - return Math.max(0, rawDuration - overlap1 - overlap2)
+- 各種別の控除計算:
+  - 外出 (outTime, returnTime): retMin <= outMin なら 0、それ以外は calculateNetDeductionMinutes(outMin, retMin)
+  - 遅刻 (arrivalTime): arrivalMin <= 510 (08:30) なら 0、それ以外は calculateNetDeductionMinutes(510, arrivalMin)
+  - 早退 (leaveTime): leaveMin >= 1050 (17:30) なら 0、それ以外は calculateNetDeductionMinutes(leaveMin, 1050)
+- 丸め後区間の表記関数:
+  - 外出: "${floorTo30(outMin)をHH:mm}〜${ceilTo30(retMin)をHH:mm}"
+  - 遅刻: arrMin <= 510 ? "08:30〜08:30" : "08:30〜${ceilTo30(arrMin)をHH:mm}"
+  - 早退: leaveMin >= 1050 ? "17:30〜17:30" : "${floorTo30(leaveMin)をHH:mm}〜17:30"
+- 時間表示フォーマット:
+  - formatDurationJapanese(min): "${Math.floor(min / 60)}時間${String(min % 60).padStart(2, '0')}分" （例: "1時間00分", "0時間30分"）
+
+■ 3-5. クイック打刻（今すぐ記録）の挙動
+すべて今日の日付・現在時刻（HH:mm）で記録する。
+1) 「外出（出た）」: type=OUTING_OUT, recordTime=現在HH:mm, endTime="", deductionMinutes=0
+2) 「外出（戻った）」:
+   - 今日の日付の最新 OUTING_OUT を探す（createdAt DESC, id DESC で最新1件）。
+   - 見つかった場合（ペア成立）: その OUTING_OUT レコードを type=OUTING_PAIRED, endTime=現在HH:mm, deductionMinutes=calculateOutingDeduction(out.recordTime, 現在HH:mm), memo=両方非空なら " / " 結合 に更新。
+   - 見つからない場合: type=OUTING_RETURN, recordTime=現在HH:mm, endTime="", deductionMinutes=0 で新規登録。
+3) 「遅刻（今すぐ打刻）」: type=LATE, recordTime=現在HH:mm, deductionMinutes=calculateLateDeduction(現在HH:mm)
+4) 「早退（今すぐ打刻）」: type=EARLY_LEAVE, recordTime=現在HH:mm, deductionMinutes=calculateEarlyLeaveDeduction(現在HH:mm)
+
+■ 3-6. 毎月20日締め（MonthlyClosing）＆年次集計
+- ClosingPeriod(year, month):
+  - startDate = 前月21日（month==1なら前年12月21日）
+  - endDate = 当月20日
+  - titleLabel = "${year}年${month}月度（${start.month}/${start.day}〜${end.month}/${end.day}）"
+  - 初期期間 ClosingPeriod.forDate(today): today.day <= 20 なら (today.year, today.month)、today.day >= 21 なら翌月度（12月なら翌年1月度）。
+- 締め期間内の集計ルール:
+  - FULL_DAY: usedFullDayEvents += 1, usedFullSlotDays += max(0, -deltaFullDays), used35Count += max(0, -delta35Count), used45Count += max(0, -delta45Count)
+  - HOURS_3_5: used35Count += (delta35Count < 0 ? -delta35Count : 1)
+  - HOURS_4_5: used45Count += (delta45Count < 0 ? -delta45Count : 1)
+  - ABSENCE: absenceCount += 1
+  - EARLY_LEAVE: earlyLeaveCount += 1, earlyLeaveDeductionMinutes += max(0, deductionMinutes)
+  - LATE: lateCount += 1, lateDeductionMinutes += max(0, deductionMinutes)
+  - OUTING_PAIRED: outingCount += 1, outingDeductionMinutes += max(0, deductionMinutes)
+  - OUTING_OUT / OUTING_RETURN: outingUnpairedCount += 1
+  - totalNonWorkingDeductionMinutes = earlyLeaveDeductionMinutes + lateDeductionMinutes + outingDeductionMinutes
+- 年次集計（ダッシュボード最下部用）:
+  - recordDate が "${現在年}-" で始まる履歴から EARLY_LEAVE, LATE, ABSENCE の年間件数を集計。
+
+■ 3-7. 年次自動更新（1年に1回のみ適用）
+- アプリ起動時およびフォアグラウンド復帰時（visibilitychange === visible）にチェック。
+- 実行条件:
+  1. renewGrantFullDays > 0 || renewGrant35Count > 0 || renewGrant45Count > 0
+  2. lastAutoRenewYear < today.year
+  3. effectiveRenewalDate(today.year, renewMonth, renewDay) <= today
+     （※2月30日等の存在しない日は、その月の末日・閏年考慮の daysInMonth にクランプする）
+- 実行処理:
+  - remainingFullDays += grantFull, remaining35Count += grant35, remaining45Count += grant45
+  - lastAutoRenewYear = today.year
+  - AUTO_RENEWAL 履歴を1件追加:
+    recordDate = renewalDate.toIsoString(), type="AUTO_RENEWAL", deltaに各grant値, memo="自動更新（${grantSummary}）"
+  - スナックバー通知: 「今年の有給休暇が自動更新されました（${grantSummary}）」
+
+■ 3-8. フォーマット文字列ルール（完全一致）
+- 日付表示: "${year}年${month}月${day}日 (${曜日1文字 日/月/火/水/木/金/土})"
+- 履歴バッジ文言 (formatHistoryBadge):
+  - FULL_DAY: deltaFullDays<0 → "1日（1日枠より消化）" / delta35<0 && delta45<0 → "1日（3.5H+4.5Hより消化）" / それ以外 → "1日"
+  - HOURS_3_5: deltaFullDays<0 && delta45>0 → "3.5H（1日枠より使用・4.5H+1）" / それ以外 → "3.5H"
+  - HOURS_4_5: deltaFullDays<0 && delta35>0 → "4.5H（1日枠より使用・3.5H+1）" / それ以外 → "4.5H"
+  - AUTO_RENEWAL: "自動更新"
+  - その他: type.shortBadge
+- 残数変動テキスト (formatDeltaImpact):
+  各非ゼロ要素を " / " で連結（例: "1日枠 -1日 / 4.5H +1回"）。全て0なら "残数変動なし"。
+- 付与サマリー (formatGrantSummary):
+  grantFull>0 → "1日:+${n}日", grant35>0 → "3.5H:+${n}回", grant45>0 → "4.5H:+${n}回" を " / " で連結。全て0なら "付与なし"。
+- 月次有給使用合計 (formatMonthlyUsedSummary):
+  usedFullSlotDays>0 → "1日枠 × ${n}日", used35Count>0 → "3.5H × ${n}回", used45Count>0 → "4.5H × ${n}回" を " / " で連結。全て0なら "0回"。
+  さらに usedFullDayEvents > usedFullSlotDays の場合は改行して「（1日有給 計${usedFullDayEvents}日取得）」を併記。
+
+================================================================================
+4. 画面レイアウト・UI構成・全機能仕様
+================================================================================
+■ 4-1. 全体ナビゲーション構造
+- レスポンシブ分岐:
+  - 画面幅 < 840px（iPhone標準）:
+    - 下部ナビゲーションバー（2タブ）:
+      1) 「打刻・記録」
+      2) 「月次まとめ」
+    - 設定画面表示中（isSettingsOpen = true）は別ページとして全画面表示し、下部ナビゲーションとMainHeaderBarを隠す。
+  - 画面幅 >= 840px（iPad/横長/Desktop）:
+    - 左側 NavigationRail（1)「記録」, 2)「月次」）＋右コンテンツエリア
+    - 「打刻・記録」タブは最大幅1120px・左右2カラム分割（左カラム: HeroCard + QuickStampCard + QuickInputCard、右カラム: 履歴一覧）。
+- スマホ幅時の「打刻・記録」タブは最大幅600px中央寄せで上から順に縦スクロール。
+
+■ 4-2. 上部ヘッダー（MainHeaderBar）※通常タブ表示時
+- 左側:
+  - 1行目: タイトル（記録タブ時「有給手帳」、月次まとめタブ時「有給手帳・月次まとめ」・太字）
+    - Mrs. GREEN APPLEモード時、隣にゴールドピルバッジ「Mrs. GREEN APPLE EDITION」を表示
+    - FF風時、隣に作品バッジ（ffEdition.shortLabel、例: 「FF7リメイク」）を表示
+  - 2行目サブタイトル:
+    - エヴァ風: 「SYSTEM ACTIVE・定時 8:30-17:30」
+    - FF風: 各作品固有の headerSubtitle
+    - Mrs. GREEN APPLE: 「LIVE STAGE・定時 8:30-17:30（休憩除外）」
+    - その他（標準・初音ミク）: 「定時 8:30〜17:30（休憩除外・30分刻み）」
+- 右側: 「⚙ 設定」ボタン（設定画面へ遷移）
+
+■ 4-3. タブ1「打刻・記録」の各カード（上から順）
+【1】DashboardHeroCard（有給ステータスカード）
+- 上部行:
+  - 左タイトル:
+    - エヴァ風: 1日/3.5H/4.5Hのいずれかが1以下なら「有給残数モニター［残数警告］」、それ以外「有給残数モニター［正常］」
+    - FF風: 各作品固有の heroTitle
+    - 初音ミク風: 「有給サウンドレベル（3枠）」
+    - Mrs. GREEN APPLE: 「有給ステータス（3枠・グリーンアップル）」
+    - 標準: 「有給休暇の残数（3枠管理）」
+  - 左サブタイトル: 「1日は1日枠を優先消化（0日時は3.5H+4.5H）」
+  - 右チップ: 「毎年${renewMonth}/${renewDay}更新」
+- 中央3枠横並び（CountHeroBox × 3、均等幅 gap: 6px）:
+  - 左枠: 「1日有給」 / 単位「日」
+  - 中枠: 「3.5H」 / 単位「回」
+  - 右枠: 「4.5H」 / 単位「回」
+  - 各枠の右上インジケータ:
+    - FF風: 作品ごとのインジケータ（マテリア発光玉 / ピクセル指カーソル / ダイヤ結晶 / FF5の4元素クリスタル横並び / ミニマルライン）
+    - Mrs. GREEN APPLE: リンゴ型SVG/Canvasアイコン（残数>0でアップルグリーン＋ツヤ＋光沢、0でグレーリンゴ）
+    - エヴァ風: 残数<=1 のとき赤バッジ「残数警告」
+  - 各枠の数値表記:
+    - エヴァ風以外: 「あと <大きい太字数字> <単位>」
+    - エヴァ風: 「<大きい太字数字> <単位>」（「あと 」なし、文字26px極太）
+  - 初音ミク風のみ、各枠の最下部に8セグメントの「MikuLevelMeterBar」を表示（count 0→0点灯、1〜15→比例点灯(ceil相当: Math.min(8, Math.max(1, Math.floor((count*8+15)/16))))、16以上→全8点灯。右端2本(#7,#8)はピンク #E22A7A、他は枠アクセント色、未点灯は白alpha0.14）。
+- 下部フッター帯:
+  - 「更新: ${renewMonth}/${renewDay}(${grantSummary})」
+  - ドット付き統計チップ3つ: 「●早退${yearly.earlyLeaveCount}」「●遅刻${yearly.lateCount}」「●欠勤${yearly.absenceCount}」
+
+【2】QuickStampCard（クイック打刻（今すぐ記録））
+- 上部行:
+  - 左: 「クイック打刻（今すぐ記録）」
+  - 右ステータスバッジ: 今日の日付の最新外出履歴に応じて変化
+    - OUTING_OUT: 「外出中 ${recordTime}〜」
+    - OUTING_PAIRED: 「外出済 ${recordTime}〜${endTime}」
+    - OUTING_RETURN: 「戻り ${recordTime}」
+    - なし: 「定時 8:30〜17:30」
+- 1段目ボタン（2列均等・高さ最小48px）:
+  - 左: 「外出（出た）」アイコン＋ラベル
+  - 右: 「外出（戻った）」アイコン＋ラベル（現在外出中ならアクティブ強調色）
+- 2段目ボタン（2列均等・高さ最小48px）:
+  - 左: 「遅刻（今すぐ打刻）」
+  - 右: 「早退（今すぐ打刻）」
+
+【3】QuickInputCard（日付を選んで手動登録）
+- 1段目・日付選択バー:
+  - 左「◀」前日ボタン(-1日)
+  - 中央「📅 YYYY年M月D日 (曜)（今日）」タップで日付ピッカー（モーダルまたは<input type="date">連動）
+  - 今日以外選択時は「今日」テキストボタンを表示
+  - 右「▶」翌日ボタン(+1日)
+- 2段目・グループ1「有給消費（残り回数が減る）」（3等分タイルボタン）:
+  - 「1日」: サブタイトルは remainingFullDays>0→"あと${n}日" / 3.5+4.5両方>0→"3.5+4.5で消化" / 他→"あと0日"
+  - 「3.5H」: remaining35>0→"あと${n}回" / remainingFullDays>0→"1日枠で消化" / 他→"あと0回"
+  - 「4.5H」: remaining45>0→"あと${n}回" / remainingFullDays>0→"1日枠で消化" / 他→"あと0回"
+- 3段目・グループ2「勤怠記録（残数は減らない）」（4等分タイルボタン）:
+  - 「早退」「遅刻」「外出」「欠勤」（※「外出」は OUTING_PAIRED として手動開始〜終了登録）
+  - ※全7ボタンはトグル選択（選択中をもう一度押すと解除。選択中右上にチェックマーク）。
+  - ※種類切り替え時の自動初期時刻:
+    - 遅刻 / 早退 選択時: 現在時刻 HH:mm をセット
+    - 外出 選択時: 現在時刻が 09:30以降なら started=現在-60分, end=現在 / それ以前なら start="09:00", end="10:00"
+- 条件付き時刻入力エリア（選択中のみ表示）:
+  - 遅刻 または 早退 選択時:
+    - タップで24時間時刻選択（"出社時刻: HH:mm" または "退社時刻: HH:mm"）＋右側リアルタイム控除プレビュー「控除 X時間YY分 (08:30〜HH:mm)」
+  - 外出（OUTING_PAIRED）選択時:
+    - 2列ボタン: 左「出た時刻 HH:mm」、右「戻った時刻 HH:mm」
+    - 下部に自動計算バナー:
+      - 正常時(end > start): 「自動計算される控除：X時間YY分（対象区間 HH:mm〜HH:mm・休憩除外）」（控除0分かつ範囲外なら「（休憩時間帯のみ）」）
+      - 異常時(end <= start): エラー色で「戻った時刻は出た時刻より後の時刻を指定してください」
+- メモ入力欄: プレースホルダ「メモ（任意：通院・電車遅延など）」
+- 送信ボタン（高さ48px以上）:
+  - 種類選択中かつ妥当時有効: 「「${selectedType.label}」を登録する」
+  - 未選択時無効: 「種類を選んで「登録する」」
+  - 登録成功後: 選択種類とメモをリセットし、Mrs. GREEN APPLEモード時はお祝いパーティクル発火＆お祝いサフィックス付きスナックバー表示。
+
+【4】HistorySection（履歴一覧）
+- セクションヘッダ: 左「履歴一覧」、右「全 ${count}件」ピルバッジ
+- 空時: アイコン＋「記録がありません」＋「まだ記録がありません\n上のボタンから有給や勤怠を登録できます」
+- 各履歴カード:
+  - 上段: 区分バッジ(formatHistoryBadge) ＋ 日付(YYYY年M月D日 (曜)) ＋ 時刻表示
+    - OUTING_PAIRED: "${recordTime} 〜 ${endTime}"
+    - OUTING_OUT: "${recordTime} 〜（戻り待ち）"
+    - OUTING_RETURN: "〜 ${recordTime}（出た時刻未入力）"
+    - LATE: "出社 ${recordTime}"
+    - EARLY_LEAVE: "退社 ${recordTime}"
+  - 下段:
+    - OUTING_PAIRED / LATE / EARLY_LEAVE の場合: 控除チップ「控除 X時間YY分（丸め区間）」
+    - それ以外の場合: formatDeltaImpact（残数減少はprimary色、純増加/自動更新は緑系、変動なしはグレー）
+    - メモあり（AUTO_RENEWAL以外）: 「・${memo}」
+  - 右端アクションボタン2つ（最小48px）:
+    - 「✎（編集）」ボタン → RecordTimeEditDialog を開く
+    - 「🗑（削除）」ボタン → DeleteConfirmDialog を開く
+
+■ 4-4. タブ2「月次まとめ」（MonthlyClosingView）
+- 1) 期間切替カード: 左「◀」(前月度) / 中央「毎月20日締め 月次まとめ」＋「YYYY年M月度（M/D〜M/D）」 / 右「▶」(次月度)
+- 2) ヒーロー集計カード（テーマごとの背景・枠線・装飾適用）:
+  - 「不就労控除合計（早退＋遅刻＋外出）」＋大数字「X時間YY分」
+  - 区切り線
+  - 「有給使用合計」＋右寄せ結果（formatMonthlyUsedSummary、もし1日+半休併用取得ありなら改行で「（1日有給 計N日取得）」）
+- 3) 項目別集計カード（「項目別集計」）:
+  - 行1: バッジ「有給」 / タイトル「有給使用合計」 / 値
+  - 行2: バッジ「欠勤」 / タイトル「欠勤」 / 「${n}日 / ${n}回」
+  - 行3: バッジ「早退」 / タイトル「早退」 / 「${n}回 / 合計控除 X時間YY分」
+  - 行4: バッジ「遅刻」 / タイトル「遅刻」 / 「${n}回 / 合計控除 X時間YY分」
+  - 行5: バッジ「外出」 / タイトル「外出」 / 「${n}回${未完了>0 ? "（未完了 X件）" : ""} / 合計控除 X時間YY分」
+  - 最下行: 「不就労控除合計」 / 値（太字・primary色）
+- 4) 締め期間内履歴セクション:
+  - ヘッダ「この締め期間内の履歴」＋「全 X件」
+  - 空時: 「この締め期間（M/D〜M/D）の記録はありません」
+  - 履歴カード一覧（ここからも編集・削除可能）
+
+■ 4-5. 別ページ「設定画面」（SettingsScreen）
+- ヘッダバー: 「← 戻る」ボタン ＋ 「設定」タイトル
+- セクション1「1. 現在の有給残数 手動設定・修正」:
+  - 説明「「1日」「3.5H」「4.5H」の現在の残り枠を個別に設定・修正できます。」
+  - リアルタイムプレビューボックス「設定後の残数」「1日：${full}日 ／ 3.5H：${c35}回 ／ 4.5H：${c45}回」
+  - 「1日有給の残日数（〇日）」「3.5Hの残り回数（〇回）」「4.5Hの残り回数（〇回）」の[-] [数値] [+]行（0..999）
+  - ボタン「残数を保存」→「残数を「1日: X日 / 3.5H: Y回 / 4.5H: Z回」に更新しました」
+- セクション2「2. 自動更新（有給付与）設定」:
+  - 説明「毎年指定した月日を迎えると、設定した「1日」「3.5H」「4.5H」の各枠が1年に1回自動加算されます。」
+  - ステッパー2列: 「更新月（1〜12月）」「更新日（1〜31日）」
+  - 「更新時付与：1日（+〇日）」（0..99）＋プリセットチップ「1日:+10日」「1日:+12日」「1日:+15日」「1日:+20日」
+  - 「更新時付与：3.5H（+〇回）」（0..99）、「更新時付与：4.5H（+〇回）」（0..99）
+  - 状態表示ボックス:
+    - 「設定内容：毎年 M月D日に ${grantSummary}」
+    - 状態メッセージ: 既適用時「YYYY年の自動更新：実行済み（次回はYYYY+1年）」/ 未適用&経過時「YYYY年の更新日を過ぎているため、保存時に自動加算されます」/ 未経過時「YYYY年の更新日（M月D日）を迎えると自動加算されます」
+    - 既適用 && 更新日経過 && 付与あり のときスイッチ「YYYY年分を今すぐ加算する」を表示（ONで保存するとlastAutoRenewYearを前年扱いにして即時自動付与を実行）
+  - ボタン「自動更新設定を保存」
+- セクション3「3. テーマ・背景壁紙設定」:
+  - ① レイアウト・デザインテーマ（5択ラジオカード＋右側に背景色・主色・アクセント色の3連丸プレビュー）:
+    1) STANDARD: 「標準（シンプル）」/「清潔感があり見やすい落ち着いたデザイン」
+    2) MRS_GREEN_APPLE: 「Mrs. GREEN APPLE モード」/「アップルグリーン×シャンパンゴールドのライブ＆ボタニカル演出」
+    3) FF7_CYBER_HUD: 「FF風（ファイナルファンタジー）」/「FF1〜FF16・FF7リメイクの全17作品から選択」（選択中ラベルは「FF風（ファイナルファンタジー）・${ffEdition.shortLabel}」、サブタイトルは「${ffEdition.subtitle}」）
+       ※FF風選択時のみアコーディオン展開で「シリーズ作品デザインを選択（全17種類）」ピッカーを表示（3時代グループ「ドット時代」「PS〜HD時代」「オンライン/新世代」見出しの下に各作品チップを折り返し配置）。
+    4) MIKU_SOUND: 「初音ミク風（電子の歌姫スタイル）」/「ターコイズ＆ピンクの波形スペクトラム・ミキサー風」
+    5) EVA_WARNING: 「エヴァンゲリオン風（緊急警告モニタースタイル）」/「漆黒×アンバー・ハニカム＆警告ストライプ演出」
+  - ② 背景壁紙の設定（テーマと独立したオプション）:
+    - 「背景にカスタム壁紙を使う」スイッチ＋状態テキスト
+    - 高さ104pxのプレビュー枠（設定済みならトリミング画像＋暗さオーバーレイ＋状態ピル「使用中・背景の暗さ XX%」または「保存済み壁紙（スイッチをオンにすると適用・暗さ XX%）」、未設定なら「まだ画像が選ばれていません（「画像を選ぶ」から設定）」）
+    - ボタン「画像を選ぶ」（変更時は「画像を選ぶ（変更）」）→ 画像選択＆保存後に自動でスイッチON＋「カスタム壁紙を設定しました」
+    - スライダー「背景の暗さ（文字の読みやすさ調整）」0%〜80%（0.00〜0.80）、ドラッグ中リアルタイム反映・離した時に保存
+    - ボタン「壁紙をクリア」（赤枠アウトラインボタン、保存済み画像もスイッチもリセット）
+- セクション4「4. 機種変更・データバックアップ」:
+  - 説明「現在の有給残数・自動更新設定・テーマ設定・全履歴をJSONファイルとして保存し、新しい端末へ引き継げます。」
+  - ボタン1「バックアップを書き出す（JSON保存）」
+  - ボタン2「バックアップから復元する（JSON読み込み）」
+
+■ 4-6. 各種ダイアログ仕様
+1) 履歴編集ダイアログ（RecordTimeEditDialog）:
+   - タイトル: 「履歴の編集（日付・区分・時刻）」
+   - 日付変更行（◀ / カレンダー日付タップ / ▶）
+   - 区分選択チップ（AUTO_RENEWAL以外は全7区分表示＋元々OUTING_OUT/OUTING_RETURNならそのチップも追加）
+   - 外出系選択時は「出た時刻」「戻った時刻」、遅刻・早退選択時は「出社時刻」/「退社時刻」ピッカー行＋リアルタイム控除プレビュー箱
+   - 別区分選択時は注意書き「区分を変更すると、元の残数を戻してから新しい区分で再計算して反映します。」
+   - メモ入力欄「メモ（任意）」、ボタン「更新する」/「キャンセル」
+2) 削除確認ダイアログ（DeleteConfirmDialog）:
+   - タイトル: 「履歴を削除しますか？」
+   - 対象日時・区分・メモ表示＋残数復元説明文（1日→+1日、1日(3.5+4.5)→各+1回、3.5H(1日崩し)→1日+1日・4.5H-1回(最小0)、3.5H→+1回、4.5H(1日崩し)→1日+1日・3.5H-1回(最小0)、4.5H→+1回、自動更新→付与分差し引き、その他→影響なし）
+   - 赤いボタン「削除する」/「キャンセル」
+3) 復元確認・エラーダイアログ（RestoreConfirmDialog / RestoreErrorDialog）:
+   - 確認: 「バックアップを復元しますか？」に「バックアップ作成日時」「履歴データ件数」「復元後の残数（1日/3.5H/4.5H）」「テーマ設定（カスタム壁紙: オン/オフ）」および赤字「現在のデータはすべて上書きされます。復元しますか？」を表示し「復元する」「キャンセル」
+   - エラー: 「復元に失敗しました」／「正しいバックアップファイルではありません。現在のデータはそのまま保護されています。」／「OK」
+
+■ 4-7. スナックバー文言＆Mrs. GREEN APPLE特別演出
+- 通常登録時:
+  - 1日(1日枠): 「1日有給を登録しました（1日枠より -1日消化）」
+  - 1日(半休合算): 「1日有給を登録しました（3.5H+4.5H枠より各 -1回消化）」
+  - 3.5H(通常): 「3.5H有給を登録しました（3.5H枠より -1回消化）」
+  - 3.5H(1日崩し): 「3.5H有給を登録しました（1日枠より -1日消化・4.5H +1回追加）」
+  - 4.5H(通常): 「4.5H有給を登録しました（4.5H枠より -1回消化）」
+  - 4.5H(1日崩し): 「4.5H有給を登録しました（1日枠より -1日消化・3.5H +1回追加）」
+  - 手動外出: 「外出（${start}〜${end}・控除 ${duration}）を記録しました」
+  - 手動遅刻/早退: 「${shortBadge}（${time}・控除 ${duration}）を記録しました」
+  - 欠勤: 「欠勤を記録しました」
+- クイック打刻時:
+  - 出た: 「${time} に「外出（出た）」を記録しました」
+  - 戻った(ペア成立): 「${start}〜${end} の外出を記録（控除 ${duration}）」
+  - 戻った(未ペア): 「${time} に「外出（戻った）」を記録しました（出た時刻は履歴から入力可）」
+  - 遅刻: 「${time} に遅刻を記録しました（控除 ${duration}）」
+  - 早退: 「${time} に早退を記録しました（控除 ${duration}）」
+- Mrs. GREEN APPLEモード選択中の登録・打刻成功時のみ:
+  - 有給消費時: 文末に「・記録完了！ケセラセラ♪」を付加
+  - 勤怠・外出打刻時: 文末に「・お疲れさまです！登録しました♪」を付加
+  - 同時に全画面最前面(pointer-events: none)で「ステージライトパーティクル演出（MgaStageLightParticlesOverlay）」を820ms再生する：画面下部〜中腹の14箇所からアップルグリーン(#5CE65C)とシャンパンゴールド(#F7D358)の光球（ぼかし外光+高輝度コア）が左右にsin波揺れしながら上昇してフェードアウトし、3個に1個は白い4芒星キラキラを描画する。
+
+================================================================================
+5. 全テーマ配色・形状・背景Canvas演出（1px/1hex誤差なく再現）
+================================================================================
+■ 共通3レイヤー合成仕様（カスタム壁紙との両立）
+- Layer 1（最背面）: useCustomWallpaper=true かつ壁紙画像あり時、画像全面表示（object-fit: cover）＋ 黒オーバーレイ（opacity: wallpaperDarkness 0.0〜0.8）。未設定時はフォールバック背景色 #0A0E14（壁紙ON時）またはテーマ背景色。
+- Layer 2（中間）: 各テーマ固有のCanvas背景演出（壁紙ON時は不透明度を0.65〜0.75倍に抑えて壁紙を主役にしつつ世界観を重ねる）。
+- Layer 3（前面）: カード・ナビバーを壁紙ON時は半透明すりガラス（alpha 0.48〜0.78、標準テーマはCard #000000 55% + 白枠25% / SubBox #000000 38% / NavBar #070A0F 88%）、さらに各テーマ固有の枠線・角形状はそのまま維持する。
+
+■ テーマ1: STANDARD（標準・シンプル）
+- Lightモード:
+  - primary:#09726D, primaryLight:#0D9488, primaryContainer:#D5F0EC, onPrimaryContainer:#053835
+  - secondary:#435B58, secondaryContainer:#E1EAE8, tertiary:#E06D44, tertiaryContainer:#FFE5DC
+  - background:#F4F7F6, surface:#FFFFFF, surfaceVariant:#E9F0EE, outline:#D4DFDC, textPrimary:#131D1B, textSecondary:#516360, error:#DC2626
+  - ヒーローカード: #09726D→#0D9488の斜めグラデーション＋右上に白8%の装飾円
+- Darkモード（OSダーク連動）:
+  - primary:#5CDAD1, onPrimary:#003734, primaryContainer:#084F4B, onPrimaryContainer:#BAF4EE
+  - background:#0E1413, surface:#161E1D, surfaceVariant:#212B29, outline:#33423F, textPrimary:#EAF1EF, textSecondary:#A0B3AF, error:#F87171
+- カスタム壁紙ON時（Glassダーク）:
+  - primary:#5EEAD4, secondary:#7DD3FC, tertiary:#F9A8D4, background:#0A0E14, surface:#0F141B, outline:rgba(255,255,255,0.25)
+  - Card背景: rgba(0,0,0,0.55), SubBox背景: rgba(0,0,0,0.38), NavBar背景: rgba(7,10,15,0.88)
+- 意味別バッジ色（通常時 / 壁紙ON時は背景rgba(0,0,0,0.38)で文字色をGlass系に）:
+  - 1日: bg #D7F2EE / fg #085C57 (壁紙: #5EEAD4)
+  - 3.5H: bg #DCF0FA / fg #0369A1 (壁紙: #7DD3FC)
+  - 4.5H: bg #E6E8FC / fg #3730A3 (壁紙: #F9A8D4)
+  - 自動更新: bg #D1FAE5 / fg #047857 (壁紙: #5EEAD4)
+  - 早退: bg #FEF3C7 / fg #B45309 (壁紙: #FCD34D)
+  - 遅刻: bg #FFEDD5 / fg #C2410C (壁紙: #FDBA74)
+  - 欠勤: bg #FEE2E2 / fg #B91C1C (壁紙: #FDA4AF)
+  - 外出(出た・手動): bg #E0F2FE / fg #0369A1 (壁紙: #7DD3FC)
+  - 外出(戻った): bg #CCFBF1 / fg #0F766E (壁紙: #5EEAD4)
+- 角丸: カード18〜20px、ボタン12px
+
+■ テーマ2: MRS_GREEN_APPLE（Mrs. GREEN APPLE モード）
+- 配色:
+  - bgTop:#091E14, bgBottom:#133A27（縦グラデ）
+  - cardTop:#0E3020, cardBottom:#081D13（縦グラデ、通常alpha 0.92〜0.98、壁紙ON時 0.48〜0.54）
+  - surfaceVariant:#133B28, MgaGlassSubBoxBg:rgba(8,27,18,0.45), optionUnselectedBg:#071A11
+  - primary(MgaAppleGreen):#5CE65C, light:#A7F3D0, deep:#16A34A
+  - secondary/gold(MgaChampagneGold):#F7D358, goldSoft:#2B240C
+  - textPrimary:#FFFFFF, textSecondary:#D9F7E4, grayApple:#64748B, error:#FDA4AF
+- 枠線＆文字シャドウ:
+  - カード外枠: 1.5〜1.8pxの斜めグラデーション枠線（#5CE65C → #F7D358）
+  - CountHeroBox枠: 残数>0は #5CE65C→#F7D358、残数0は #64748B
+  - ヘッダーやヒーロー数字にドロップシャドウ（rgba(0,0,0,0.72), offsetY:2px, blur:6px）
+  - ヒーローカード内に右上グリーン光彩・左下ゴールド光彩のラジアルグラデ、さらに数字は白＋単位はゴールド(#F7D358)
+- 背景Canvas演出（MgaStageAtmosphereCanvas）:
+  - 左上(0.12, 0.08)アップルグリーン＆右上(0.88, 0.14)シャンパンゴールドの円形スポットライト光彩
+  - 上端から斜めに差し込む2本の半透明ステージビーム（左:グリーン、右:ゴールド）
+  - 右下(0.82, 0.88)からの3重同心円アコースティック波紋ライン（半径 0.24w, 0.36w, 0.48w）
+  - 6点のボケ光円（0.14/0.22緑, 0.86/0.31金, 0.24/0.68金, 0.76/0.62緑, 0.12/0.86緑, 0.90/0.79金）＋偶数番目に白い4芒星キラキラ
+- リンゴインジケータ（GreenAppleIndicatorIcon 18x18）:
+  - ヘタ（ゴールド曲線）＋葉（#86EFAC）＋くびれのあるリンゴシルエット（アクティブ時は #BBF7D0→#5CE65C→#16A34A ラジアルグラデ＋背面グロー＋白光沢ハイライト、残数0は #94A3B8→#64748B→#475569 のグレーリンゴ）
+- 角丸: カード18〜20px、ボタン14px
+
+■ テーマ3: MIKU_SOUND（初音ミク風）
+- 配色:
+  - 通常ライト: bg:#F5FFFD, card:#FFFFFF(枠 #39C5BB 50%), primary:#39C5BB, primaryDark:#0E877F, cyanSoft:#DDF7F5, secondary/pink:#E22A7A, pinkSoft:#FCE7F3, textPrimary:#0F292C, textSecondary:#4A6B6E, outline:#A7E3DE
+  - 壁紙ON時ダーク: bg:#0A141A, surface:#0E1B24, card:rgba(12,24,33,0.60) (枠 #39C5BB 72%), primary:#39C5BB, secondary:#FF6BA9, textPrimary:#FFFFFF, textSecondary:#D5F5F2
+  - ヒーローカード＆月次ヒーローカードは常にダークパネル斜めグラデ（#13202A → #0F3438、2px #39C5BB枠）
+- 背景Canvas演出:
+  - 全面背景: 36px間隔のシアン方眼グリッド + 下部88%位置に振幅を持つピンクのサイン・コサイン波形ライン
+  - ヒーローカード内（MikuSoundSpectrumCanvas）: 18px間隔グリッド + 下部に14本のイコライザーバー（比率 [0.28, 0.52, 0.78, 0.44, 0.88, 0.62, 0.35, 0.70, 0.94, 0.56, 0.40, 0.74, 0.48, 0.30]、idx%4==2のみピンク他はシアン）+ 中央にシアン波＆ピンク波の2重サイン曲線
+- スロット別色: 1日=#39C5BB / 3.5H=#5CE1E6 / 4.5H=#E22A7A ＋ 8セグメントレベルメーター
+- 角丸: カード18〜20px、ボタン12px
+
+■ テーマ4: EVA_WARNING（エヴァンゲリオン風）
+- 配色:
+  - EvaBlack:#0B0B0E, EvaSurface:#141419, EvaSurfaceVariant:#1E1E26
+  - EvaOrange:#FF7A00, EvaOrangeSoft:#2B1705, EvaRed:#E60012, EvaRedSoft:#2B0609, EvaGreen:#00E676, EvaGreenSoft:#082214
+  - textPrimary:#F8FAFC, textSecondary:#FFB266
+- 残数警告状態: 1日 / 3.5H / 4.5H のいずれかが 1以下 のとき、ヒーローカード背景が #2B0609・枠線が #E60012・ハザードバーも赤に変化し、該当枠に赤バッジ「残数警告」・数字が #E60012 になる（通常時は数字 #00E676・枠 #FF7A00）。
+- 装飾・形状:
+  - ハザードストライプバー（EvaHazardStripeBar）: 高さ8px、黒地に10px幅・45度斜めのオレンジ(#FF7A00)または赤(#E60012)の警戒縞模様をヒーローカード上下端に配置。
+  - ハニカムオーバーレイ（EvaHoneycombOverlay）: 半径18pxの正六角形ハニカム格子を画面全体および全カード背面に薄く描画（画面8.5〜11%、カード5.5〜6.5%）。
+  - 角丸: 極めて角張った4px（カード4px、ボタン・バッジ3px）、枠線2px。
+
+■ テーマ5: FF7_CYBER_HUD（FF風 全17作品詳細スペック）
+すべてのカードは指定の角形状(SHARP=角丸0〜2px / CUT=左上&右下切り欠き / ROUNDED=角丸)＋指定のグラデ背景(cardTop→cardBottom)＋外枠(outerBorderWidth & 単色またはouterBorderEndColorへのグラデ)＋二重内枠(innerBorderColor 3px内側)を描画する。
+※FF7_CLASSIC のみカード背景グラデを斜め(左上→右下)、他は縦グラデ。
+
+【時代1：ドット時代】
+1. id="FF1", shortLabel="FF1", displayTitle="FF1（光の戦士）", subtitle="レトロブルー×ドット白二重枠・等幅"
+   - bg:#000078→#000038, card:#0000B0→#000060, sub:#000080, primary:#FFFFFF, secondary:#FDE047, tertiary:#93C5FD, text:#FFFFFF/#BFDBFE, warn:#F87171
+   - outerBorder:#FFFFFF(2px), innerBorder:#DBEAFE(1px), corner:SHARP(0px), font:Monospace, letterSpacing:0.8px
+   - indicator:FINGER_CURSOR（白いピクセル手袋型カーソル→、0時はグレーダイヤ）, slotColors:[#FFFFFF, #93C5FD, #FDE047]
+   - heroTitle:"FF1 COMMAND STATUS", headerSubtitle:"FF1・光の戦士コマンド（定時 8:30-17:30）", bgMotif:PIXEL_WINDOW（12px間隔走査線）
+
+2. id="FF2", shortLabel="FF2", displayTitle="FF2（クリムゾン）", subtitle="深紅×暗紫×白二重枠・レトロ"
+   - bg:#280510→#14030B, card:#5B0B21→#2B0613, sub:#3D0819, primary:#FDA4AF, secondary:#FDE047, tertiary:#C084FC, text:#FFF1F2/#FECDD3, warn:#FF4D6D
+   - outerBorder:#FFFFFF(2px), innerBorder:#FDA4AF(1px), corner:SHARP(0px), font:Monospace, letterSpacing:0.6px
+   - indicator:FINGER_CURSOR, slotColors:[#FFFFFF, #FDA4AF, #FDE047]
+   - heroTitle:"FF2 WILD ROSE STATUS", headerSubtitle:"FF2・クリムゾンコマンド（定時 8:30-17:30）", bgMotif:PIXEL_WINDOW
+
+3. id="FF3", shortLabel="FF3", displayTitle="FF3（クリスタル）", subtitle="スカイブルー×白枠・ダイヤ結晶"
+   - bg:#0A2E6E→#04173B, card:#0F4C9E→#072860, sub:#093678, primary:#7DD3FC, secondary:#FFFFFF, tertiary:#FDE047, text:#F0F9FF/#BAE6FD, warn:#FCA5A5
+   - outerBorder:#FFFFFF(2px), innerBorder:#7DD3FC(1px), corner:SHARP(2px), font:Monospace, letterSpacing:0.6px
+   - indicator:CRYSTAL_DIAMOND（ひし形クリスタル中央ハイライト線入り）, slotColors:[#7DD3FC, #FFFFFF, #FDE047]
+   - heroTitle:"FF3 CRYSTAL JOB HUD", headerSubtitle:"FF3・風のクリスタル（定時 8:30-17:30）", bgMotif:CRYSTAL_FACETS（3箇所の大きなひし形ワイヤーフレーム）
+
+4. id="FF4", shortLabel="FF4", displayTitle="FF4（月と聖騎士）", subtitle="深紺バイオレット×シルバー枠"
+   - bg:#16133B→#0B0921, card:#282266→#14103B, sub:#1E1950, primary:#E2E8F0, secondary:#C4B5FD, tertiary:#FDE047, text:#F8FAFC/#C4B5FD, warn:#F87171
+   - outerBorder:#E2E8F0→#94A3B8(2px), innerBorder:#C4B5FD(1px), corner:ROUNDED(4px), font:Monospace, letterSpacing:0.5px
+   - indicator:CRYSTAL_DIAMOND, slotColors:[#E2E8F0, #C4B5FD, #FDE047]
+   - heroTitle:"FF4 LUNAR STATUS", headerSubtitle:"FF4・暗黒と光（定時 8:30-17:30）", bgMotif:NIGHT_STARS（5点の星ドット）
+
+5. id="FF5", shortLabel="FF5", displayTitle="FF5（4つの心）", subtitle="青緑×4元素ジョブクリスタル"
+   - bg:#04292B→#021619, card:#084C4D→#04272B, sub:#06383B, primary:#34D399, secondary:#38BDF8, tertiary:#FBBF24, text:#ECFDF5/#A7F3D0, warn:#FB7185
+   - outerBorder:#FEF3C7(2px), innerBorder:#34D399(1px), corner:ROUNDED(4px), font:Monospace, letterSpacing:0.4px
+   - indicator:JOB_CRYSTALS（風#34D399・水#38BDF8・火#FB7185・土#FBBF24の小型ダイヤ4連）, slotColors:[#34D399, #38BDF8, #FBBF24]
+   - heroTitle:"FF5 FOUR CRYSTALS", headerSubtitle:"FF5・4つのジョブクリスタル（定時 8:30-17:30）", bgMotif:CRYSTAL_FACETS
+
+6. id="FF6", shortLabel="FF6", displayTitle="FF6（魔導蒸気）", subtitle="セピアブルー×アンティーク金枠"
+   - bg:#1A222D→#1F1812, card:#283546→#211C18, sub:#1F2730, primary:#FBBF24, secondary:#93C5FD, tertiary:#F59E0B, text:#FEF3C7/#D6D3D1, warn:#FB7185
+   - outerBorder:#D4AF37→#92702B(2px), innerBorder:#FDE68A(0.9px), corner:ROUNDED(5px,btn 4px), font:Monospace, letterSpacing:0.3px
+   - indicator:CRYSTAL_DIAMOND, slotColors:[#FBBF24, #93C5FD, #FDE68A]
+   - heroTitle:"FF6 MAGITEK STEAM", headerSubtitle:"FF6・魔導アーマー＆スチーム（定時 8:30-17:30）", bgMotif:STEAM_GEARS（右上＆左下に8歯車ワイヤーフレーム）
+
+【時代2：PS〜HD時代】
+7. id="FF7_CLASSIC", shortLabel="FF7", displayTitle="FF7（オリジナル）", subtitle="青→黒グラデ×白二重枠・マテリア"
+   - bg:#082D86→#030816, card:#0D44B8→#04091B(斜め), sub:#071B54, primary:#4ADE80, secondary:#60A5FA, tertiary:#FACC15, text:#FFFFFF/#DBEAFE, warn:#FB7185
+   - outerBorder:#FFFFFF(2px), innerBorder:#BFDBFE(1px), corner:ROUNDED(7px,btn 5px), font:Sans, letterSpacing:0.3px
+   - indicator:MATERIA_ORB（立体球面グラデ＋外光グロー＋白ハイライト点）, slotColors:[#4ADE80, #60A5FA, #FACC15]
+   - heroTitle:"FF7 CLASSIC WINDOW", headerSubtitle:"FF7オリジナル・メニューウィンドウ（定時 8:30-17:30）", bgMotif:PIXEL_WINDOW
+
+8. id="FF7_REMAKE", shortLabel="FF7リメイク", displayTitle="FF7 リメイク（魔晄HUD）", subtitle="切り欠きサイバーHUD×魔晄グリーン"
+   - bg:#050B1A→#0D1D3E, card:#0F2657→#07132C, sub:#132C5C, primary:#00E5A0, secondary:#38BDF8, tertiary:#FACC15, text:#F0FDF9/#93C5FD, warn:#FB7185
+   - outerBorder:#00E5A0→#38BDF8(1.8px), innerBorder:#38BDF8(0.9px), corner:CUT(card 12px/4px斜め切り欠き, btn 7px切り欠き), font:Sans
+   - indicator:MATERIA_ORB, slotColors:[#00E5A0, #38BDF8, #FACC15]
+   - heroTitle:"有給ステータス（3枠HUD）", headerSubtitle:"HUD STATUS・定時 8:30-17:30", bgMotif:MAKO_GRID（右上魔晄緑・左下シアン光彩＋48pxグリッド）
+
+9. id="FF8", shortLabel="FF8", displayTitle="FF8（SeeD）", subtitle="スチールグレー×サイバーブルー"
+   - bg:#191F26→#0F1318, card:#28313D→#171D24, sub:#1F2730, primary:#38BDF8, secondary:#CBD5E1, tertiary:#F59E0B, text:#F1F5F9/#94A3B8, warn:#EF4444
+   - outerBorder:#94A3B8→#38BDF8(1.6px), innerBorder:#38BDF8(0.8px), corner:CUT(card 8px,btn 4px), font:Sans, letterSpacing:0.3px
+   - indicator:MINIMAL_LINE（14x4px横バー）, slotColors:[#38BDF8, #CBD5E1, #F59E0B]
+   - heroTitle:"FF8 SeeD JUNCTION", headerSubtitle:"FF8・Balamb Garden HUD（定時 8:30-17:30）", bgMotif:SEED_HUD（56px水平線＋対角スキャンライン）
+
+10. id="FF9", shortLabel="FF9", displayTitle="FF9（アレクサンドリア）", subtitle="羊皮紙ブラウン×ゴールド装飾"
+    - bg:#2D1C16→#1A0F0B, card:#472D23→#2B1A14, sub:#382219, primary:#FBBF24, secondary:#86EFAC, tertiary:#FDE68A, text:#FEF3C7/#E7D3B5, warn:#FCA5A5
+    - outerBorder:#F59E0B→#B45309(2px), innerBorder:#FDE68A(0.8px), corner:ROUNDED(10px,btn 8px), font:Serif, letterSpacing:0.2px
+    - indicator:CRYSTAL_DIAMOND, slotColors:[#FBBF24, #86EFAC, #FDE68A]
+    - heroTitle:"FF9 ALEXANDRIA", headerSubtitle:"FF9・クラシックファンタジー（定時 8:30-17:30）", bgMotif:PARCHMENT_CREST
+
+11. id="FF10", shortLabel="FF10", displayTitle="FF10（スピラの水光）", subtitle="アクア×波紋×サンイエロー"
+    - bg:#063D4D→#031F2B, card:#0B5B6E→#052D3B, sub:#084554, primary:#2DD4BF, secondary:#FACC15, tertiary:#67E8F9, text:#ECFEFF/#A5F3FC, warn:#FB7185
+    - outerBorder:#2DD4BF→#FACC15(1.8px), innerBorder:#67E8F9(0.8px), corner:ROUNDED(16px,btn 12px), font:Sans
+    - indicator:CRYSTAL_DIAMOND, slotColors:[#2DD4BF, #67E8F9, #FACC15]
+    - heroTitle:"FF10 SPIRA AQUA", headerSubtitle:"FF10・水と光のスピラ（定時 8:30-17:30）", bgMotif:WATER_RIPPLES（右上0.80,0.24中心の4重同心円波紋）
+
+【時代3：オンライン/新世代】
+12. id="FF11", shortLabel="FF11", displayTitle="FF11（ヴァナ・ディール）", subtitle="深夜ネイビー×ゴールド縁MMO風"
+    - bg:#091233→#04081A, card:#102057→#070F2E, sub:#0C1742, primary:#EAB308, secondary:#93C5FD, tertiary:#FDE68A, text:#F8FAFC/#BFDBFE, warn:#F87171
+    - outerBorder:#EAB308→#CA8A04(1.8px), innerBorder:#FDE68A(0.8px), corner:ROUNDED(6px,btn 4px), font:Sans, letterSpacing:0.2px
+    - indicator:CRYSTAL_DIAMOND, slotColors:[#EAB308, #93C5FD, #FDE68A]
+    - heroTitle:"FF11 VANA'DIEL LOG", headerSubtitle:"FF11・ヴァナ・ディール（定時 8:30-17:30）", bgMotif:NIGHT_STARS
+
+13. id="FF12", shortLabel="FF12", displayTitle="FF12（イヴァリース）", subtitle="羊皮紙ゴールド×ガンビット細線"
+    - bg:#261B0E→#140E07, card:#3B2B17→#21170C, sub:#2E2111, primary:#FACC15, secondary:#38BDF8, tertiary:#FB923C, text:#FEF3C7/#E5CFA0, warn:#FB7185
+    - outerBorder:#C89B3C→#9A7125(1.8px), innerBorder:#FDE68A(0.8px), corner:ROUNDED(4px,btn 3px), font:Serif, letterSpacing:0.2px
+    - indicator:MINIMAL_LINE, slotColors:[#FACC15, #38BDF8, #FB923C]
+    - heroTitle:"FF12 IVALICE GAMBIT", headerSubtitle:"FF12・イヴァリース戦術盤（定時 8:30-17:30）", bgMotif:GAMBIT_LINES
+
+14. id="FF13", shortLabel="FF13", displayTitle="FF13（クリスタルガラス）", subtitle="アイスブルー×ローズピンク発光"
+    - bg:#0F263D→#173654, card:#1B3F60→#112942, sub:#153452, primary:#7DD3FC, secondary:#F472B6, tertiary:#E0F2FE, text:#F0F9FF/#BAE6FD, warn:#F43F5E
+    - outerBorder:#BAE6FD→#F472B6(1.6px), innerBorder:#FFFFFF(0.7px), corner:ROUNDED(12px,btn 10px), font:Sans, letterSpacing:0.2px, headerWeight:600
+    - indicator:CRYSTAL_DIAMOND, slotColors:[#7DD3FC, #E0F2FE, #F472B6]
+    - heroTitle:"FF13 COCOON CRYSTARIUM", headerSubtitle:"FF13・クリスタリウムガラス（定時 8:30-17:30）", bgMotif:ICE_SHARDS
+
+15. id="FF14", shortLabel="FF14", displayTitle="FF14（エオルゼア）", subtitle="ダークスレート×シャンパン金枠"
+    - bg:#17191F→#0E1015, card:#23262F→#14161D, sub:#1C1F28, primary:#E5C158, secondary:#60A5FA, tertiary:#34D399, text:#F8FAFC/#CBD5E1, warn:#FB7185
+    - outerBorder:#E5C158→#B38E2D(1.6px), innerBorder:#FDF2C5(0.7px), corner:ROUNDED(6px,btn 5px), font:Serif, letterSpacing:0.1px
+    - indicator:CRYSTAL_DIAMOND, slotColors:[#E5C158, #60A5FA, #34D399]
+    - heroTitle:"FF14 EORZEA HUD", headerSubtitle:"FF14・エオルゼア黄金枠（定時 8:30-17:30）", bgMotif:GOLD_DIAMONDS
+
+16. id="FF15", shortLabel="FF15", displayTitle="FF15（ルシス王家）", subtitle="マット漆黒×白銀細枠・王家青"
+    - bg:#08090C→#12141A, card:#16181F→#0C0E13, sub:#1A1D26, primary:#60A5FA, secondary:#E2E8F0, tertiary:#38BDF8, text:#F8FAFC/#94A3B8, warn:#F87171
+    - outerBorder:#E2E8F0→#3B82F6(1.1px), innerBorder:なし, corner:SHARP(2px), font:Sans, letterSpacing:0.5px, headerWeight:500
+    - indicator:MINIMAL_LINE, slotColors:[#60A5FA, #E2E8F0, #38BDF8]
+    - heroTitle:"FF15 LUCIS ROYAL ARMS", headerSubtitle:"FF15・ノクティス・モダン漆黒（定時 8:30-17:30）", bgMotif:ROYAL_BLUE_GLOW（上部中央0.5,0.18に青ラジアル光彩）
+
+17. id="FF16", shortLabel="FF16", displayTitle="FF16（ヴァリスゼア）", subtitle="漆黒×深紅×アンティーク金・明朝"
+    - bg:#0D090A→#190A0D, card:#1B1012→#0E0809, sub:#231316, primary:#D97706, secondary:#EF4444, tertiary:#FDE68A, text:#FAF5F0/#D6C7BC, warn:#DC2626
+    - outerBorder:#B91C1C→#D97706(1.8px), innerBorder:#D97706(0.8px), corner:SHARP(2px), font:Serif, letterSpacing:0.4px, headerWeight:900
+    - indicator:CRYSTAL_DIAMOND, slotColors:[#F59E0B, #EF4444, #FDE68A]
+    - heroTitle:"FF16 VALISTHEA CHRONICLE", headerSubtitle:"FF16・漆黒×深紅×アンティーク金（定時 8:30-17:30）", bgMotif:EMBER_SPARKS（右下赤ラジアル光彩＋5個のアンバー/赤火の粉ドット）
+
+================================================================================
+6. JSONバックアップ完全構造・バリデーション（Android版と相互移行可能）
+================================================================================
+■ ファイル名: yukyu_backup_YYYYMMDD.json（UTF-8・インデント2）
+■ JSONフォーマット例（全キー厳守）:
+    {
+      "appTag": "yukyu_techo_backup",
+      "appName": "有給手帳",
+      "schemaVersion": 1,
+      "exportedAt": "2026/04/01 09:00:00",
+      "exportedAtMillis": 1775001600000,
+      "settings": {
+        "remainingFullDays": 10,
+        "remaining35Count": 1,
+        "remaining45Count": 0,
+        "renewMonth": 4,
+        "renewDay": 1,
+        "renewGrantFullDays": 20,
+        "renewGrant35Count": 0,
+        "renewGrant45Count": 0,
+        "lastAutoRenewYear": 2026,
+        "themeStyle": "MRS_GREEN_APPLE",
+        "ffEdition": "FF7_REMAKE",
+        "useCustomWallpaper": false,
+        "wallpaperDarkness": 0.45
+      },
+      "history": [
+        {
+          "recordDate": "2026-04-01",
+          "recordTime": "10:15",
+          "endTime": "13:10",
+          "deductionMinutes": 150,
+          "type": "OUTING_PAIRED",
+          "typeLabel": "外出",
+          "deltaFullDays": 0,
+          "delta35Count": 0,
+          "delta45Count": 0,
+          "memo": "通院",
+          "createdAt": 1775006100000
+        }
+      ]
+    }
+
+■ パース・バリデーション規則（復元時）:
+- root.appTag === "yukyu_techo_backup" 必須。
+- settings 必須キー9項目: remainingFullDays, remaining35Count, remaining45Count, renewMonth, renewDay, renewGrantFullDays, renewGrant35Count, renewGrant45Count, lastAutoRenewYear（いずれも整数、負数不可、renewMonthは1..12、renewDayは1..31）。
+- オプションキー互換処理:
+  - themeStyle 省略時は "STANDARD"（未知のIDも "STANDARD" へフォールバック）
+  - ffEdition 省略時は "FF7_REMAKE"（未知のIDも "FF7_REMAKE" へフォールバック）
+  - useCustomWallpaper 省略時は rawThemeStyle === "CUSTOM_WALLPAPER" なら true、それ以外 false
+  - wallpaperDarkness 省略時は 0.45、範囲 0.0..0.8 にクランプ
+- history は配列必須。各要素は recordDate が妥当な YYYY-MM-DD、type が有効な10種類のいずれか、deductionMinutes >= 0 であること。
+- 復元確定時は既存の履歴を全消去してバックアップの settings・history で完全上書きする（不備があれば RestoreErrorDialog を出し、既存データを1バイトも変更しない）。
