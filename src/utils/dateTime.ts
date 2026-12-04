@@ -91,17 +91,43 @@ export const BREAK1_END = 12 * 60 + 50; // 770 (12:50)
 export const BREAK2_START = 14 * 60 + 50; // 890 (14:50)
 export const BREAK2_END = 15 * 60; // 900 (15:00)
 
-export function floorTo30(min: number): number {
-  return Math.floor(Math.max(0, min) / 30) * 30;
+export function floorWorkTime(min: number): number {
+  const m = Math.max(0, min);
+  if (m < BREAK1_START) {
+    return Math.floor(m / 30) * 30;
+  }
+  if (m < BREAK1_END) {
+    return BREAK1_END; // 770 (12:50)
+  }
+  if (m < BREAK2_START) {
+    return BREAK1_END + Math.floor((m - BREAK1_END) / 30) * 30;
+  }
+  if (m < BREAK2_END) {
+    return BREAK2_END; // 900 (15:00)
+  }
+  return Math.floor(m / 30) * 30;
 }
 
-export function ceilTo30(min: number): number {
-  return Math.floor((Math.max(0, min) + 29) / 30) * 30;
+export function ceilWorkTime(min: number): number {
+  const m = Math.max(0, min);
+  if (m <= BREAK1_START) {
+    return Math.floor((m + 29) / 30) * 30;
+  }
+  if (m <= BREAK1_END) {
+    return BREAK1_START; // 720 (12:00)
+  }
+  if (m <= BREAK2_START) {
+    return BREAK1_END + Math.floor((m - BREAK1_END + 29) / 30) * 30;
+  }
+  if (m <= BREAK2_END) {
+    return BREAK2_START; // 890 (14:50)
+  }
+  return Math.floor((m + 29) / 30) * 30;
 }
 
 export function calculateNetDeductionMinutes(rawStartMin: number, rawEndMin: number): number {
-  const start = floorTo30(rawStartMin);
-  const end = ceilTo30(rawEndMin);
+  const start = floorWorkTime(rawStartMin);
+  const end = ceilWorkTime(rawEndMin);
   if (end <= start) return 0;
   const rawDuration = end - start;
   const overlap1 = Math.max(0, Math.min(end, BREAK1_END) - Math.max(start, BREAK1_START));
@@ -135,21 +161,21 @@ export function formatOutingRoundedRange(outTime: string, returnTime: string): s
   const outMin = parseHHmmToMinutes(outTime);
   const retMin = parseHHmmToMinutes(returnTime);
   if (outMin === null || retMin === null) return '';
-  return `${minutesToHHmm(floorTo30(outMin))}〜${minutesToHHmm(ceilTo30(retMin))}`;
+  return `${minutesToHHmm(floorWorkTime(outMin))}〜${minutesToHHmm(ceilWorkTime(retMin))}`;
 }
 
 export function formatLateRoundedRange(arrivalTime: string): string {
   const arrMin = parseHHmmToMinutes(arrivalTime);
   if (arrMin === null) return '08:30〜08:30';
   if (arrMin <= WORK_START_MIN) return '08:30〜08:30';
-  return `08:30〜${minutesToHHmm(ceilTo30(arrMin))}`;
+  return `08:30〜${minutesToHHmm(ceilWorkTime(arrMin))}`;
 }
 
 export function formatEarlyLeaveRoundedRange(leaveTime: string): string {
   const leaveMin = parseHHmmToMinutes(leaveTime);
   if (leaveMin === null) return '17:30〜17:30';
   if (leaveMin >= WORK_END_MIN) return '17:30〜17:30';
-  return `${minutesToHHmm(floorTo30(leaveMin))}〜17:30`;
+  return `${minutesToHHmm(floorWorkTime(leaveMin))}〜17:30`;
 }
 
 export function formatDurationJapanese(minutes: number): string {
