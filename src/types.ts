@@ -8,7 +8,57 @@ export type LeaveRecordType =
   | 'AUTO_RENEWAL'
   | 'OUTING_OUT'
   | 'OUTING_RETURN'
-  | 'OUTING_PAIRED';
+  | 'OUTING_PAIRED'
+  | 'HOLIDAY_WORK'
+  | 'COMP_LEAVE';
+
+export type HolidayWorkUnit =
+  | 'FULL_DAY'
+  | 'HALF_3_5_AM'
+  | 'HALF_3_5_PM'
+  | 'HALF_4_5_AM'
+  | 'HALF_4_5_PM'
+  | 'CUSTOM_30M';
+
+export type CompanyCalendarOverrideType = 'WORKDAY' | 'COMPANY_HOLIDAY';
+export type CompanyCalendarSource = 'MANUAL' | 'ICS_IMPORT';
+
+export interface CompanyCalendarDay {
+  date: string; // YYYY-MM-DD
+  overrideType: CompanyCalendarOverrideType;
+  label: string;
+  source: CompanyCalendarSource;
+}
+
+export interface ResolvedDayInfo {
+  date: string;
+  weekdayIndex: number; // 0=Sun..6=Sat
+  weekdayLabel: string; // 日..土
+  isSunday: boolean;
+  isSaturday: boolean;
+  nationalHolidayName: string | null;
+  companyOverride: CompanyCalendarDay | null;
+  isHoliday: boolean;
+  isForcedHoliday: boolean; // Sunday or national holiday
+  isSaturdayWorkday: boolean;
+  isCompanyHoliday: boolean;
+  isOverlapHoliday: boolean; // nationalHoliday/Sat/Sun AND COMPANY_HOLIDAY
+  displayLabel: string; // e.g. "元日 ／ 冬季休暇", "土曜出勤", "平日"
+  shortMarker: string; // compact cell marker e.g. "元/冬", "出", "冬"
+  statusText: string; // e.g. "休み：元日 ／ 冬季休暇" or "出勤日：土曜出勤"
+}
+
+export interface GroupedCompanyCalendarRange {
+  id: string;
+  startDate: string;
+  endDate: string;
+  dayCount: number;
+  overrideType: CompanyCalendarOverrideType;
+  label: string;
+  source: CompanyCalendarSource;
+  dates: string[];
+  overlappingHolidays: string[]; // e.g. ["1/1 元日"]
+}
 
 export interface LeaveRecordTypeMeta {
   type: LeaveRecordType;
@@ -40,7 +90,7 @@ export const LEAVE_RECORD_TYPE_META: Record<LeaveRecordType, LeaveRecordTypeMeta
     isAttendance: false,
     isAutoRenewal: false,
     isOutingType: false,
-    supportsTimeEdit: false,
+    supportsTimeEdit: true,
   },
   HOURS_4_5: {
     type: 'HOURS_4_5',
@@ -50,7 +100,7 @@ export const LEAVE_RECORD_TYPE_META: Record<LeaveRecordType, LeaveRecordTypeMeta
     isAttendance: false,
     isAutoRenewal: false,
     isOutingType: false,
-    supportsTimeEdit: false,
+    supportsTimeEdit: true,
   },
   EARLY_LEAVE: {
     type: 'EARLY_LEAVE',
@@ -122,6 +172,26 @@ export const LEAVE_RECORD_TYPE_META: Record<LeaveRecordType, LeaveRecordTypeMeta
     isOutingType: true,
     supportsTimeEdit: true,
   },
+  HOLIDAY_WORK: {
+    type: 'HOLIDAY_WORK',
+    label: '休日出勤',
+    shortBadge: '休出',
+    isPaidLeave: false,
+    isAttendance: true,
+    isAutoRenewal: false,
+    isOutingType: false,
+    supportsTimeEdit: true,
+  },
+  COMP_LEAVE: {
+    type: 'COMP_LEAVE',
+    label: '代休',
+    shortBadge: '代休',
+    isPaidLeave: false,
+    isAttendance: true,
+    isAutoRenewal: false,
+    isOutingType: false,
+    supportsTimeEdit: false,
+  },
 };
 
 export const VALID_LEAVE_RECORD_TYPES: LeaveRecordType[] = [
@@ -135,6 +205,8 @@ export const VALID_LEAVE_RECORD_TYPES: LeaveRecordType[] = [
   'OUTING_OUT',
   'OUTING_RETURN',
   'OUTING_PAIRED',
+  'HOLIDAY_WORK',
+  'COMP_LEAVE',
 ];
 
 export type ThemeStyleId =
@@ -168,6 +240,7 @@ export interface AppSettings {
   remainingFullDays: number;
   remaining35Count: number;
   remaining45Count: number;
+  initialCompLeaveDays: number;
   renewMonth: number;
   renewDay: number;
   renewGrantFullDays: number;
@@ -193,6 +266,9 @@ export interface HistoryRecord {
   delta45Count: number;
   memo: string;
   createdAt: number; // Unix epoch ms
+  grantCompLeave?: boolean;
+  holidayWorkUnit?: HolidayWorkUnit;
+  holidayWorkMinutes?: number;
 }
 
 export interface ClosingPeriod {
@@ -218,6 +294,9 @@ export interface MonthlySummary {
   outingUnpairedCount: number;
   outingDeductionMinutes: number;
   totalNonWorkingDeductionMinutes: number;
+  holidayWorkCount: number;
+  holidayWorkMinutes: number;
+  compLeaveCount: number;
 }
 
 export interface YearlySummary {
@@ -231,4 +310,6 @@ export interface ParsedBackupData {
   exportedAtMillis: number;
   settings: AppSettings;
   history: Omit<HistoryRecord, 'id'>[];
+  companyCalendarDays: CompanyCalendarDay[];
+  calendarCollapsed: boolean;
 }

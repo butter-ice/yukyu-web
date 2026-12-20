@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import { Calendar, ChevronLeft, ChevronRight, Clock } from 'lucide-react';
 import {
   HistoryRecord,
+  HolidayWorkUnit,
   LEAVE_RECORD_TYPE_META,
   LeaveRecordType,
   ParsedBackupData,
@@ -9,17 +10,22 @@ import {
 import { ThemeTokens, hexToRgba } from '../themes/themeTokens';
 import {
   addDaysIso,
+  buildValidWorkTimeOptions30m,
   calculateEarlyLeaveDeduction,
+  calculateHolidayWorkMinutes,
   calculateLateDeduction,
   calculateOutingDeduction,
   formatDurationJapanese,
   formatEarlyLeaveRoundedRange,
+  formatHoursDecimal1,
   formatJapaneseDate,
   formatLateRoundedRange,
   formatOutingRoundedRange,
   getDefaultOutingTimes,
+  getHolidayWorkUnitPreset,
   getNowHHmm,
   pad2,
+  PAID_LEAVE_TIME_PRESETS,
   parseHHmmToMinutes,
 } from '../utils/dateTime';
 import { formatHistoryBadge } from '../utils/leaveLogic';
@@ -252,6 +258,8 @@ export const RecordTimeEditDialog: React.FC<{
       newStartTime: string;
       newEndTime: string;
       newMemo: string;
+      newGrantCompLeave?: boolean;
+      newHolidayWorkUnit?: HolidayWorkUnit;
     },
   ) => void;
   onClose: () => void;
@@ -273,7 +281,11 @@ export const RecordTimeEditDialog: React.FC<{
   const [type, setType] = useState<LeaveRecordType>('FULL_DAY');
   const [startTime, setStartTime] = useState('');
   const [endTime, setEndTime] = useState('');
+  const [hwUnit, setHwUnit] = useState<HolidayWorkUnit>('FULL_DAY');
+  const [grantCompLeave, setGrantCompLeave] = useState(true);
   const [memo, setMemo] = useState('');
+
+  const timeOptions30m = useMemo(() => buildValidWorkTimeOptions30m(), []);
 
   useEffect(() => {
     if (!record) return;
@@ -288,6 +300,21 @@ export const RecordTimeEditDialog: React.FC<{
     } else if (record.type === 'OUTING_PAIRED') {
       setStartTime(record.recordTime);
       setEndTime(record.endTime);
+    } else if (
+      record.type === 'FULL_DAY' ||
+      record.type === 'HOURS_3_5' ||
+      record.type === 'HOURS_4_5' ||
+      record.type === 'COMP_LEAVE'
+    ) {
+      setStartTime(record.recordTime);
+      setEndTime(record.endTime);
+    } else if (record.type === 'HOLIDAY_WORK') {
+      const u = record.holidayWorkUnit ?? 'FULL_DAY';
+      const preset = getHolidayWorkUnitPreset(u);
+      setHwUnit(u);
+      setStartTime(record.recordTime || preset.start);
+      setEndTime(record.endTime || preset.end);
+      setGrantCompLeave(Boolean(record.grantCompLeave));
     } else {
       setStartTime(record.recordTime);
       setEndTime('');
@@ -306,6 +333,8 @@ export const RecordTimeEditDialog: React.FC<{
     'LATE',
     'OUTING_PAIRED',
     'ABSENCE',
+    'HOLIDAY_WORK',
+    'COMP_LEAVE',
   ];
   const chips: LeaveRecordType[] = isAutoRenewal
     ? ['AUTO_RENEWAL']
@@ -325,6 +354,24 @@ export const RecordTimeEditDialog: React.FC<{
       const def = getDefaultOutingTimes();
       setStartTime(def.start);
       setEndTime(def.end);
+    } else if (nextType === 'FULL_DAY') {
+      setStartTime(PAID_LEAVE_TIME_PRESETS.FULL_DAY.start);
+      setEndTime(PAID_LEAVE_TIME_PRESETS.FULL_DAY.end);
+    } else if (nextType === 'HOURS_3_5') {
+      setStartTime(PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.start);
+      setEndTime(PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.end);
+    } else if (nextType === 'HOURS_4_5') {
+      setStartTime(PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.start);
+      setEndTime(PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.end);
+    } else if (nextType === 'HOLIDAY_WORK') {
+      const preset = getHolidayWorkUnitPreset('FULL_DAY');
+      setHwUnit('FULL_DAY');
+      setStartTime(preset.start);
+      setEndTime(preset.end);
+      setGrantCompLeave(calculateHolidayWorkMinutes(preset.start, preset.end) >= 480);
+    } else if (nextType === 'COMP_LEAVE') {
+      setStartTime(PAID_LEAVE_TIME_PRESETS.COMP_LEAVE.start);
+      setEndTime(PAID_LEAVE_TIME_PRESETS.COMP_LEAVE.end);
     }
   };
 
@@ -340,6 +387,11 @@ export const RecordTimeEditDialog: React.FC<{
     (bothOutingTimes
       ? sMin !== null && eMin !== null && eMin > sMin
       : Boolean(startTime || endTime));
+
+  const hwValid =
+    type !== 'HOLIDAY_WORK' || (sMin !== null && eMin !== null && eMin > sMin);
+  const hwWorkMinutes =
+    type === 'HOLIDAY_WORK' && hwValid ? calculateHolidayWorkMinutes(startTime, endTime) : 0;
 
   const previewDeduction =
     type === 'LATE'
@@ -553,6 +605,256 @@ export const RecordTimeEditDialog: React.FC<{
           </div>
         )}
 
+        {(type === 'HOURS_3_5' || type === 'HOURS_4_5') && (
+          <div className="mt-4 space-y-2">
+            <p className="text-xs font-bold" style={{ color: tokens.textSecondary }}>
+              時間帯（午前／午後）
+            </p>
+            <div className="grid grid-cols-2 gap-2">
+              {type === 'HOURS_3_5' ? (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartTime(PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.start);
+                      setEndTime(PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.end);
+                    }}
+                    className="tabular-nums min-h-[44px] border text-xs font-bold"
+                    style={{
+                      backgroundColor:
+                        startTime === '08:30' && endTime === '12:00'
+                          ? tokens.primaryContainer
+                          : tokens.subBoxBackground,
+                      borderColor:
+                        startTime === '08:30' && endTime === '12:00'
+                          ? tokens.primary
+                          : tokens.outline,
+                      borderWidth: startTime === '08:30' && endTime === '12:00' ? '2px' : '1px',
+                      color: tokens.textPrimary,
+                      borderRadius: `${tokens.btnRadiusPx}px`,
+                    }}
+                  >
+                    午前（08:30〜12:00）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartTime(PAID_LEAVE_TIME_PRESETS.HOURS_3_5_PM.start);
+                      setEndTime(PAID_LEAVE_TIME_PRESETS.HOURS_3_5_PM.end);
+                    }}
+                    className="tabular-nums min-h-[44px] border text-xs font-bold"
+                    style={{
+                      backgroundColor:
+                        startTime === '13:50' && endTime === '17:30'
+                          ? tokens.primaryContainer
+                          : tokens.subBoxBackground,
+                      borderColor:
+                        startTime === '13:50' && endTime === '17:30'
+                          ? tokens.primary
+                          : tokens.outline,
+                      borderWidth: startTime === '13:50' && endTime === '17:30' ? '2px' : '1px',
+                      color: tokens.textPrimary,
+                      borderRadius: `${tokens.btnRadiusPx}px`,
+                    }}
+                  >
+                    午後（13:50〜17:30）
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartTime(PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.start);
+                      setEndTime(PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.end);
+                    }}
+                    className="tabular-nums min-h-[44px] border text-xs font-bold"
+                    style={{
+                      backgroundColor:
+                        startTime === '08:30' && endTime === '13:50'
+                          ? tokens.primaryContainer
+                          : tokens.subBoxBackground,
+                      borderColor:
+                        startTime === '08:30' && endTime === '13:50'
+                          ? tokens.primary
+                          : tokens.outline,
+                      borderWidth: startTime === '08:30' && endTime === '13:50' ? '2px' : '1px',
+                      color: tokens.textPrimary,
+                      borderRadius: `${tokens.btnRadiusPx}px`,
+                    }}
+                  >
+                    午前（08:30〜13:50）
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStartTime(PAID_LEAVE_TIME_PRESETS.HOURS_4_5_PM.start);
+                      setEndTime(PAID_LEAVE_TIME_PRESETS.HOURS_4_5_PM.end);
+                    }}
+                    className="tabular-nums min-h-[44px] border text-xs font-bold"
+                    style={{
+                      backgroundColor:
+                        startTime === '12:50' && endTime === '17:30'
+                          ? tokens.primaryContainer
+                          : tokens.subBoxBackground,
+                      borderColor:
+                        startTime === '12:50' && endTime === '17:30'
+                          ? tokens.primary
+                          : tokens.outline,
+                      borderWidth: startTime === '12:50' && endTime === '17:30' ? '2px' : '1px',
+                      color: tokens.textPrimary,
+                      borderRadius: `${tokens.btnRadiusPx}px`,
+                    }}
+                  >
+                    午後（12:50〜17:30）
+                  </button>
+                </>
+              )}
+            </div>
+          </div>
+        )}
+
+        {type === 'HOLIDAY_WORK' && (
+          <div className="mt-4 space-y-2.5">
+            <div className="flex flex-wrap gap-1.5">
+              {(
+                [
+                  'FULL_DAY',
+                  'HALF_3_5_AM',
+                  'HALF_3_5_PM',
+                  'HALF_4_5_AM',
+                  'HALF_4_5_PM',
+                  'CUSTOM_30M',
+                ] as HolidayWorkUnit[]
+              ).map((u) => {
+                const preset = getHolidayWorkUnitPreset(u);
+                const active = hwUnit === u;
+                return (
+                  <button
+                    key={u}
+                    type="button"
+                    onClick={() => {
+                      setHwUnit(u);
+                      if (u !== 'CUSTOM_30M') {
+                        setStartTime(preset.start);
+                        setEndTime(preset.end);
+                        setGrantCompLeave(calculateHolidayWorkMinutes(preset.start, preset.end) >= 480);
+                      }
+                    }}
+                    className="min-h-[34px] border px-2.5 text-[11px] font-bold"
+                    style={{
+                      backgroundColor: active ? tokens.primary : tokens.subBoxBackground,
+                      borderColor: active ? tokens.primary : tokens.outline,
+                      color: active ? tokens.primaryTextOnPrimary : tokens.textPrimary,
+                      borderRadius: '8px',
+                    }}
+                  >
+                    {preset.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            {hwUnit === 'CUSTOM_30M' ? (
+              <div className="grid grid-cols-2 gap-2">
+                <select
+                  value={startTime}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setStartTime(v);
+                    setGrantCompLeave(calculateHolidayWorkMinutes(v, endTime) >= 480);
+                  }}
+                  className="tabular-nums h-11 border px-2 text-base font-bold"
+                  style={{
+                    backgroundColor: tokens.subBoxBackground,
+                    borderColor: tokens.outline,
+                    color: tokens.textPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                >
+                  {timeOptions30m.map((t) => (
+                    <option key={`es-${t}`} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={endTime}
+                  onChange={(e) => {
+                    const v = e.target.value;
+                    setEndTime(v);
+                    setGrantCompLeave(calculateHolidayWorkMinutes(startTime, v) >= 480);
+                  }}
+                  className="tabular-nums h-11 border px-2 text-base font-bold"
+                  style={{
+                    backgroundColor: tokens.subBoxBackground,
+                    borderColor: tokens.outline,
+                    color: tokens.textPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                >
+                  {timeOptions30m.map((t) => (
+                    <option key={`ee-${t}`} value={t}>
+                      {t}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            ) : (
+              <p className="tabular-nums text-xs font-bold" style={{ color: tokens.textSecondary }}>
+                時間帯：{startTime} 〜 {endTime}
+              </p>
+            )}
+
+            {hwValid ? (
+              <p
+                className="tabular-nums p-2 text-xs font-bold"
+                style={{
+                  backgroundColor: tokens.subBoxBackground,
+                  color: tokens.primary,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                実働時間：{formatHoursDecimal1(hwWorkMinutes)}（{formatDurationJapanese(hwWorkMinutes)}）
+              </p>
+            ) : (
+              <p
+                className="p-2 text-xs font-bold"
+                style={{
+                  backgroundColor: tokens.errorSoft,
+                  color: tokens.error,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                退社時刻は出社時刻より後の時刻を指定してください
+              </p>
+            )}
+
+            <label className="flex min-h-[40px] cursor-pointer items-center justify-between gap-2 text-xs font-bold">
+              <span>代休を付与する（+1日）</span>
+              <input
+                type="checkbox"
+                checked={grantCompLeave}
+                onChange={(e) => setGrantCompLeave(e.target.checked)}
+                className="h-5 w-5 accent-teal-600"
+              />
+            </label>
+          </div>
+        )}
+
+        {type === 'COMP_LEAVE' && (
+          <p
+            className="tabular-nums mt-4 p-2.5 text-xs font-bold"
+            style={{
+              backgroundColor: tokens.subBoxBackground,
+              color: tokens.textSecondary,
+              borderRadius: `${tokens.btnRadiusPx}px`,
+            }}
+          >
+            1日単位：08:30 〜 17:30（代休残 -1日）
+          </p>
+        )}
+
         {/* Memo */}
         <div className="mt-4">
           <input
@@ -586,7 +888,7 @@ export const RecordTimeEditDialog: React.FC<{
           </button>
           <button
             type="button"
-            disabled={!outingValid}
+            disabled={!outingValid || !hwValid}
             onClick={() =>
               onSave(record, {
                 newDate: date,
@@ -594,6 +896,8 @@ export const RecordTimeEditDialog: React.FC<{
                 newStartTime: startTime,
                 newEndTime: endTime,
                 newMemo: memo,
+                newGrantCompLeave: type === 'HOLIDAY_WORK' ? grantCompLeave : undefined,
+                newHolidayWorkUnit: type === 'HOLIDAY_WORK' ? hwUnit : undefined,
               })
             }
             className="flex min-h-[48px] flex-1 items-center justify-center font-extrabold disabled:opacity-45"
@@ -642,6 +946,12 @@ export const DeleteConfirmDialog: React.FC<{
     }
   } else if (record.type === 'AUTO_RENEWAL') {
     restoreDesc = '削除すると、この自動更新で付与された分が現在の残数から差し引かれます。';
+  } else if (record.type === 'HOLIDAY_WORK') {
+    restoreDesc = record.grantCompLeave
+      ? '削除すると、付与された代休残数が -1日 差し引かれます（有給残数への影響はありません）。'
+      : '有給残数・代休残数への影響はありません。';
+  } else if (record.type === 'COMP_LEAVE') {
+    restoreDesc = '削除すると、代休残数が +1日 復元されます（有給残数への影響はありません）。';
   }
 
   return (
@@ -756,6 +1066,12 @@ export const RestoreConfirmDialog: React.FC<{
             <span className="font-bold">
               {backup.settings.themeStyle}（カスタム壁紙:{' '}
               {backup.settings.useCustomWallpaper ? 'オン' : 'オフ'}）
+            </span>
+          </p>
+          <p className="tabular-nums">
+            <span style={{ color: tokens.textSecondary }}>代休初期値／会社カレンダー：</span>
+            <span className="font-bold">
+              {backup.settings.initialCompLeaveDays}日 ／ {backup.companyCalendarDays.length}日分
             </span>
           </p>
         </div>

@@ -2,6 +2,7 @@ import {
   AppSettings,
   ClosingPeriod,
   HistoryRecord,
+  HolidayWorkUnit,
   LEAVE_RECORD_TYPE_META,
   LeaveRecordType,
   MonthlySummary,
@@ -9,12 +10,17 @@ import {
 } from '../types';
 import {
   calculateEarlyLeaveDeduction,
+  calculateHolidayWorkMinutes,
   calculateLateDeduction,
   calculateOutingDeduction,
   effectiveRenewalDateIso,
   formatDurationJapanese,
+  formatHoursDecimal1,
+  getHolidayWorkUnitPreset,
   getNowHHmm,
+  getPaidLeavePeriodLabel,
   getTodayIso,
+  PAID_LEAVE_TIME_PRESETS,
   parseHHmmToMinutes,
   parseIsoDate,
   toIsoDate,
@@ -26,6 +32,7 @@ export function createDefaultSettings(): AppSettings {
     remainingFullDays: 0,
     remaining35Count: 0,
     remaining45Count: 0,
+    initialCompLeaveDays: 0,
     renewMonth: 4,
     renewDay: 1,
     renewGrantFullDays: 20,
@@ -38,6 +45,21 @@ export function createDefaultSettings(): AppSettings {
     wallpaperDarkness: 0.45,
     wallpaperUpdatedAt: 0,
   };
+}
+
+export function computeCompLeaveBalance(
+  settings: Pick<AppSettings, 'initialCompLeaveDays'>,
+  history: HistoryRecord[],
+): number {
+  let balance = settings.initialCompLeaveDays ?? 0;
+  for (const r of history) {
+    if (r.type === 'HOLIDAY_WORK' && r.grantCompLeave === true) {
+      balance += 1;
+    } else if (r.type === 'COMP_LEAVE') {
+      balance -= 1;
+    }
+  }
+  return balance;
 }
 
 export function sortHistoryRecords(records: HistoryRecord[]): HistoryRecord[] {
@@ -253,6 +275,9 @@ export function computeMonthlySummary(records: HistoryRecord[], period: ClosingP
     outingUnpairedCount: 0,
     outingDeductionMinutes: 0,
     totalNonWorkingDeductionMinutes: 0,
+    holidayWorkCount: 0,
+    holidayWorkMinutes: 0,
+    compLeaveCount: 0,
   };
 
   for (const r of records) {
@@ -288,6 +313,18 @@ export function computeMonthlySummary(records: HistoryRecord[], period: ClosingP
       case 'OUTING_OUT':
       case 'OUTING_RETURN':
         summary.outingUnpairedCount += 1;
+        break;
+      case 'HOLIDAY_WORK': {
+        summary.holidayWorkCount += 1;
+        const workMin =
+          typeof r.holidayWorkMinutes === 'number'
+            ? r.holidayWorkMinutes
+            : calculateHolidayWorkMinutes(r.recordTime, r.endTime);
+        summary.holidayWorkMinutes += Math.max(0, workMin);
+        break;
+      }
+      case 'COMP_LEAVE':
+        summary.compLeaveCount += 1;
         break;
       case 'AUTO_RENEWAL':
         break;
@@ -388,8 +425,15 @@ export function buildManualRegisterMessage(
   endTime: string,
   deductionMinutes: number,
   isMgaMode: boolean,
+  extra?: {
+    grantCompLeave?: boolean;
+    holidayWorkMinutes?: number;
+  },
 ): string {
   let msg = '';
+  const periodLabel = getPaidLeavePeriodLabel(type, startTime, endTime);
+  const periodSuffix = periodLabel ? `（${periodLabel}）` : '';
+
   if (type === 'FULL_DAY') {
     if (delta.deltaFullDays < 0) {
       msg = '1日有給を登録しました（1日枠より -1日消化）';
@@ -398,15 +442,15 @@ export function buildManualRegisterMessage(
     }
   } else if (type === 'HOURS_3_5') {
     if (delta.deltaFullDays < 0 && delta.delta45Count > 0) {
-      msg = '3.5H有給を登録しました（1日枠より -1日消化・4.5H +1回追加）';
+      msg = `3.5H${periodSuffix}有給を登録しました（1日枠より -1日消化・4.5H +1回追加）`;
     } else {
-      msg = '3.5H有給を登録しました（3.5H枠より -1回消化）';
+      msg = `3.5H${periodSuffix}有給を登録しました（3.5H枠より -1回消化）`;
     }
   } else if (type === 'HOURS_4_5') {
     if (delta.deltaFullDays < 0 && delta.delta35Count > 0) {
-      msg = '4.5H有給を登録しました（1日枠より -1日消化・3.5H +1回追加）';
+      msg = `4.5H${periodSuffix}有給を登録しました（1日枠より -1日消化・3.5H +1回追加）`;
     } else {
-      msg = '4.5H有給を登録しました（4.5H枠より -1回消化）';
+      msg = `4.5H${periodSuffix}有給を登録しました（4.5H枠より -1回消化）`;
     }
   } else if (type === 'OUTING_PAIRED') {
     msg = `外出（${startTime}〜${endTime}・控除 ${formatDurationJapanese(deductionMinutes)}）を記録しました`;
@@ -415,6 +459,15 @@ export function buildManualRegisterMessage(
     msg = `${shortBadge}（${startTime}・控除 ${formatDurationJapanese(deductionMinutes)}）を記録しました`;
   } else if (type === 'ABSENCE') {
     msg = '欠勤を記録しました';
+  } else if (type === 'HOLIDAY_WORK') {
+    const workMin =
+      typeof extra?.holidayWorkMinutes === 'number'
+        ? extra.holidayWorkMinutes
+        : calculateHolidayWorkMinutes(startTime, endTime);
+    const grantText = extra?.grantCompLeave ? '・代休+1日付与' : '';
+    msg = `休日出勤（${startTime}〜${endTime}・${formatHoursDecimal1(workMin)}${grantText}）を記録しました`;
+  } else if (type === 'COMP_LEAVE') {
+    msg = '代休（08:30〜17:30・代休残 -1日）を登録しました';
   }
 
   if (isMgaMode && msg) {
@@ -543,9 +596,19 @@ export function applyHistoryEditLogic(
     newStartTime: string;
     newEndTime: string;
     newMemo: string;
+    newGrantCompLeave?: boolean;
+    newHolidayWorkUnit?: HolidayWorkUnit;
   },
 ): { ok: true; updatedRecord: HistoryRecord; updatedSettings: AppSettings } | { ok: false; error: string } {
-  const { newDate, newType, newStartTime, newEndTime, newMemo } = params;
+  const {
+    newDate,
+    newType,
+    newStartTime,
+    newEndTime,
+    newMemo,
+    newGrantCompLeave,
+    newHolidayWorkUnit,
+  } = params;
   const oldType = existing.type;
 
   if (oldType === 'AUTO_RENEWAL') {
@@ -596,6 +659,9 @@ export function applyHistoryEditLogic(
   let resolvedStart = '';
   let resolvedEnd = '';
   let resolvedDeduction = 0;
+  let resolvedGrantCompLeave: boolean | undefined = undefined;
+  let resolvedHolidayWorkUnit: HolidayWorkUnit | undefined = undefined;
+  let resolvedHolidayWorkMinutes: number | undefined = undefined;
 
   if (newIsOuting) {
     const s = newStartTime.trim();
@@ -637,6 +703,67 @@ export function applyHistoryEditLogic(
     resolvedStart = newStartTime.trim() || getNowHHmm();
     resolvedEnd = '';
     resolvedDeduction = calculateEarlyLeaveDeduction(resolvedStart);
+  } else if (newType === 'FULL_DAY') {
+    resolvedStart = PAID_LEAVE_TIME_PRESETS.FULL_DAY.start;
+    resolvedEnd = PAID_LEAVE_TIME_PRESETS.FULL_DAY.end;
+    resolvedDeduction = 0;
+  } else if (newType === 'HOURS_3_5') {
+    const s = newStartTime.trim();
+    const e = newEndTime.trim();
+    if (
+      (s === PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.start &&
+        e === PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.end) ||
+      (s === PAID_LEAVE_TIME_PRESETS.HOURS_3_5_PM.start &&
+        e === PAID_LEAVE_TIME_PRESETS.HOURS_3_5_PM.end)
+    ) {
+      resolvedStart = s;
+      resolvedEnd = e;
+    } else {
+      resolvedStart = PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.start;
+      resolvedEnd = PAID_LEAVE_TIME_PRESETS.HOURS_3_5_AM.end;
+    }
+    resolvedDeduction = 0;
+  } else if (newType === 'HOURS_4_5') {
+    const s = newStartTime.trim();
+    const e = newEndTime.trim();
+    if (
+      (s === PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.start &&
+        e === PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.end) ||
+      (s === PAID_LEAVE_TIME_PRESETS.HOURS_4_5_PM.start &&
+        e === PAID_LEAVE_TIME_PRESETS.HOURS_4_5_PM.end)
+    ) {
+      resolvedStart = s;
+      resolvedEnd = e;
+    } else {
+      resolvedStart = PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.start;
+      resolvedEnd = PAID_LEAVE_TIME_PRESETS.HOURS_4_5_AM.end;
+    }
+    resolvedDeduction = 0;
+  } else if (newType === 'HOLIDAY_WORK') {
+    const unit: HolidayWorkUnit = newHolidayWorkUnit ?? existing.holidayWorkUnit ?? 'FULL_DAY';
+    const preset = getHolidayWorkUnitPreset(unit);
+    const s = unit === 'CUSTOM_30M' ? newStartTime.trim() || preset.start : preset.start;
+    const e = unit === 'CUSTOM_30M' ? newEndTime.trim() || preset.end : preset.end;
+    const sMin = parseHHmmToMinutes(s);
+    const eMin = parseHHmmToMinutes(e);
+    if (sMin === null || eMin === null || eMin <= sMin) {
+      return {
+        ok: false,
+        error: '退社時刻は出社時刻より後の時刻を指定してください',
+      };
+    }
+    const workMin = calculateHolidayWorkMinutes(s, e);
+    resolvedStart = s;
+    resolvedEnd = e;
+    resolvedDeduction = 0;
+    resolvedHolidayWorkUnit = unit;
+    resolvedHolidayWorkMinutes = workMin;
+    resolvedGrantCompLeave =
+      typeof newGrantCompLeave === 'boolean' ? newGrantCompLeave : workMin >= 480;
+  } else if (newType === 'COMP_LEAVE') {
+    resolvedStart = PAID_LEAVE_TIME_PRESETS.COMP_LEAVE.start;
+    resolvedEnd = PAID_LEAVE_TIME_PRESETS.COMP_LEAVE.end;
+    resolvedDeduction = 0;
   } else {
     resolvedStart = '';
     resolvedEnd = '';
@@ -656,6 +783,9 @@ export function applyHistoryEditLogic(
       delta35Count: nextDelta35,
       delta45Count: nextDelta45,
       memo: newMemo.trim(),
+      grantCompLeave: resolvedGrantCompLeave,
+      holidayWorkUnit: resolvedHolidayWorkUnit,
+      holidayWorkMinutes: resolvedHolidayWorkMinutes,
     },
     updatedSettings: nextSettings,
   };

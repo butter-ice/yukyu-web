@@ -72,6 +72,8 @@ export function resolveThemeTokens(
     OUTING_OUT: { bg: 'rgba(0,0,0,0.38)', fg: '#7DD3FC' },
     OUTING_PAIRED: { bg: 'rgba(0,0,0,0.38)', fg: '#7DD3FC' },
     OUTING_RETURN: { bg: 'rgba(0,0,0,0.38)', fg: '#5EEAD4' },
+    HOLIDAY_WORK: { bg: 'rgba(0,0,0,0.38)', fg: '#FBBF24' },
+    COMP_LEAVE: { bg: 'rgba(0,0,0,0.38)', fg: '#C4B5FD' },
   };
 
   if (themeStyle === 'MRS_GREEN_APPLE') {
@@ -120,6 +122,8 @@ export function resolveThemeTokens(
         OUTING_OUT: { bg: 'rgba(56,189,248,0.22)', fg: '#BAE6FD' },
         OUTING_PAIRED: { bg: 'rgba(56,189,248,0.22)', fg: '#BAE6FD' },
         OUTING_RETURN: { bg: 'rgba(92,230,92,0.22)', fg: '#A7F3D0' },
+        HOLIDAY_WORK: { bg: 'rgba(245,158,11,0.24)', fg: '#FDE68A' },
+        COMP_LEAVE: { bg: 'rgba(167,139,250,0.24)', fg: '#DDD6FE' },
       },
     };
   }
@@ -171,6 +175,8 @@ export function resolveThemeTokens(
             OUTING_OUT: { bg: 'rgba(0,0,0,0.42)', fg: '#7DD3FC' },
             OUTING_PAIRED: { bg: 'rgba(0,0,0,0.42)', fg: '#7DD3FC' },
             OUTING_RETURN: { bg: 'rgba(0,0,0,0.42)', fg: '#39C5BB' },
+            HOLIDAY_WORK: { bg: 'rgba(0,0,0,0.42)', fg: '#FBBF24' },
+            COMP_LEAVE: { bg: 'rgba(0,0,0,0.42)', fg: '#C4B5FD' },
           }
         : {
             FULL_DAY: { bg: '#DDF7F5', fg: '#0E877F' },
@@ -181,8 +187,10 @@ export function resolveThemeTokens(
             LATE: { bg: '#FFEDD5', fg: '#C2410C' },
             ABSENCE: { bg: '#FEE2E2', fg: '#B91C1C' },
             OUTING_OUT: { bg: '#E0F2FE', fg: '#0369A1' },
-            OUTING_PAIRED: { bg: ' #E0F2FE'.trim(), fg: '#0369A1' },
+            OUTING_PAIRED: { bg: '#E0F2FE', fg: '#0369A1' },
             OUTING_RETURN: { bg: '#CCFBF1', fg: '#0F766E' },
+            HOLIDAY_WORK: { bg: '#FEF3C7', fg: '#92400E' },
+            COMP_LEAVE: { bg: '#EDE9FE', fg: '#6D28D9' },
           },
     };
   }
@@ -233,6 +241,8 @@ export function resolveThemeTokens(
         OUTING_OUT: { bg: '#1E1E26', fg: '#F8FAFC' },
         OUTING_PAIRED: { bg: '#1E1E26', fg: '#FFB266' },
         OUTING_RETURN: { bg: '#082214', fg: '#00E676' },
+        HOLIDAY_WORK: { bg: '#2B1705', fg: '#FACC15' },
+        COMP_LEAVE: { bg: '#1F1533', fg: '#C4B5FD' },
       },
     };
   }
@@ -291,6 +301,8 @@ export function resolveThemeTokens(
         OUTING_OUT: { bg: hexToRgba(ff.secondary, 0.18), fg: ff.secondary },
         OUTING_PAIRED: { bg: hexToRgba(ff.secondary, 0.18), fg: ff.secondary },
         OUTING_RETURN: { bg: hexToRgba(ff.primary, 0.18), fg: ff.primary },
+        HOLIDAY_WORK: { bg: 'rgba(245,158,11,0.22)', fg: '#FCD34D' },
+        COMP_LEAVE: { bg: 'rgba(167,139,250,0.22)', fg: '#DDD6FE' },
       },
     };
   }
@@ -379,6 +391,8 @@ export function resolveThemeTokens(
         OUTING_OUT: { bg: '#0C4A6E', fg: '#BAE6FD' },
         OUTING_PAIRED: { bg: '#0C4A6E', fg: '#BAE6FD' },
         OUTING_RETURN: { bg: '#134E4A', fg: '#99F6E4' },
+        HOLIDAY_WORK: { bg: '#78350F', fg: '#FCD34D' },
+        COMP_LEAVE: { bg: '#3B0764', fg: '#DDD6FE' },
       },
     };
   }
@@ -428,6 +442,8 @@ export function resolveThemeTokens(
       OUTING_OUT: { bg: '#E0F2FE', fg: '#0369A1' },
       OUTING_PAIRED: { bg: '#E0F2FE', fg: '#0369A1' },
       OUTING_RETURN: { bg: '#CCFBF1', fg: '#0F766E' },
+      HOLIDAY_WORK: { bg: '#FEF3C7', fg: '#92400E' },
+      COMP_LEAVE: { bg: '#EDE9FE', fg: '#6D28D9' },
     },
   };
 }

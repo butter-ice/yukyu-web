@@ -1,30 +1,51 @@
-import React, { useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
+  CalendarDays,
   Check,
   ChevronDown,
   ChevronUp,
   Download,
   Image as ImageIcon,
   Minus,
+  Pencil,
   Plus,
   Trash2,
   Upload,
 } from 'lucide-react';
-import { AppSettings, FfEditionId, ThemeStyleId } from '../types';
+import {
+  AppSettings,
+  CompanyCalendarDay,
+  FfEditionId,
+  GroupedCompanyCalendarRange,
+  ThemeStyleId,
+} from '../types';
 import { FF_EDITIONS, FF_EDITION_LIST, FF_ERA_GROUPS } from '../themes/ffEditions';
 import { ThemeTokens, hexToRgba } from '../themes/themeTokens';
-import { effectiveRenewalDateIso, getTodayIso } from '../utils/dateTime';
+import {
+  canSetWorkday,
+  enumerateDateRange,
+  groupCompanyCalendarDays,
+} from '../utils/companyCalendar';
+import {
+  effectiveRenewalDateIso,
+  formatShortDateWithWeekday,
+  getTodayIso,
+} from '../utils/dateTime';
 import { formatGrantSummary } from '../utils/leaveLogic';
 import { PWAInstallButton } from './PWAInstallBanner';
 import { ThemedCard } from './ThemeCanvasLayers';
 
 interface SettingsScreenProps {
   settings: AppSettings;
+  compLeaveBalance: number;
+  companyCalendarDays: CompanyCalendarDay[];
+  icsWorkKeywords: string;
+  icsHolidayKeywords: string;
   wallpaperUrl: string | null;
   tokens: ThemeTokens;
   onBack: () => void;
-  onSaveRemaining: (full: number, c35: number, c45: number) => void;
+  onSaveRemaining: (full: number, c35: number, c45: number, initialComp: number) => void;
   onSaveAutoRenew: (params: {
     renewMonth: number;
     renewDay: number;
@@ -42,6 +63,14 @@ interface SettingsScreenProps {
   onClearWallpaper: () => void;
   onExportBackup: () => void;
   onImportBackupFile: (file: File) => void;
+  onUpsertCompanyCalendarDays: (days: CompanyCalendarDay[]) => void;
+  onRemoveCompanyCalendarDates: (dates: string[]) => void;
+  onUpdateCompanyCalendarGroupLabel: (dates: string[], newLabel: string) => void;
+  onExportMonthlyIcs: () => void;
+  onExportCompanyCalendarIcs: () => void;
+  onImportCompanyCalendarIcsFile: (file: File) => void;
+  onChangeIcsKeywords: (workKeywords: string, holidayKeywords: string) => void;
+  onNotify: (msg: string, isError?: boolean) => void;
 }
 
 const StepperRow: React.FC<{
@@ -114,6 +143,10 @@ const StepperRow: React.FC<{
 
 export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   settings,
+  compLeaveBalance,
+  companyCalendarDays,
+  icsWorkKeywords,
+  icsHolidayKeywords,
   wallpaperUrl,
   tokens,
   onBack,
@@ -128,11 +161,20 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   onClearWallpaper,
   onExportBackup,
   onImportBackupFile,
+  onUpsertCompanyCalendarDays,
+  onRemoveCompanyCalendarDates,
+  onUpdateCompanyCalendarGroupLabel,
+  onExportMonthlyIcs,
+  onExportCompanyCalendarIcs,
+  onImportCompanyCalendarIcsFile,
+  onChangeIcsKeywords,
+  onNotify,
 }) => {
   // Section 1 local state
   const [fullDays, setFullDays] = useState(settings.remainingFullDays);
   const [count35, setCount35] = useState(settings.remaining35Count);
   const [count45, setCount45] = useState(settings.remaining45Count);
+  const [initialComp, setInitialComp] = useState(settings.initialCompLeaveDays ?? 0);
 
   // Section 2 local state
   const [renewMonth, setRenewMonth] = useState(settings.renewMonth);
@@ -148,8 +190,68 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
   );
   const [localDarkness, setLocalDarkness] = useState(settings.wallpaperDarkness);
 
+  // Company calendar form state
+  const [calAddMode, setCalAddMode] = useState<'none' | 'workday' | 'holidayRange'>('none');
+  const [workdayDate, setWorkdayDate] = useState(() => getTodayIso());
+  const [workdayLabel, setWorkdayLabel] = useState('土曜出勤');
+  const [rangeStart, setRangeStart] = useState(() => getTodayIso());
+  const [rangeEnd, setRangeEnd] = useState(() => getTodayIso());
+  const [rangeLabel, setRangeLabel] = useState('冬季休暇');
+  const [calFormError, setCalFormError] = useState<string | null>(null);
+  const [editingGroupId, setEditingGroupId] = useState<string | null>(null);
+  const [editingGroupLabel, setEditingGroupLabel] = useState('');
+
+  const groupedCalendarRanges = useMemo(
+    () => groupCompanyCalendarDays(companyCalendarDays),
+    [companyCalendarDays],
+  );
+
   const wallpaperInputRef = useRef<HTMLInputElement | null>(null);
   const backupInputRef = useRef<HTMLInputElement | null>(null);
+  const icsInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleAddSingleWorkday = () => {
+    setCalFormError(null);
+    const check = canSetWorkday(workdayDate);
+    if (!check.ok) {
+      setCalFormError(check.error ?? '日曜・祝日は必ず休日のため、出勤日には設定できません');
+      return;
+    }
+    const label = workdayLabel.trim() || '会社出勤';
+    onUpsertCompanyCalendarDays([
+      { date: workdayDate, overrideType: 'WORKDAY', label, source: 'MANUAL' },
+    ]);
+    onNotify(`${formatShortDateWithWeekday(workdayDate)} を出勤日「${label}」に追加しました`);
+    setCalAddMode('none');
+  };
+
+  const handleAddHolidayRange = () => {
+    setCalFormError(null);
+    const dates = enumerateDateRange(rangeStart, rangeEnd);
+    if (dates.length === 0) {
+      setCalFormError('有効な開始日と終了日を指定してください');
+      return;
+    }
+    const label = rangeLabel.trim() || '会社休日';
+    onUpsertCompanyCalendarDays(
+      dates.map((date) => ({
+        date,
+        overrideType: 'COMPANY_HOLIDAY',
+        label,
+        source: 'MANUAL',
+      })),
+    );
+    onNotify(`${dates.length}日間を「${label}」として登録しました`);
+    setCalAddMode('none');
+  };
+
+  const handleSaveGroupLabel = (group: GroupedCompanyCalendarRange) => {
+    const nextLabel = editingGroupLabel.trim();
+    if (!nextLabel) return;
+    onUpdateCompanyCalendarGroupLabel(group.dates, nextLabel);
+    setEditingGroupId(null);
+    onNotify(`ラベルを「${nextLabel}」に更新しました`);
+  };
 
   const todayIso = getTodayIso();
   const currentYear = new Date().getFullYear();
@@ -304,11 +406,30 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
                 onChange={setCount45}
                 tokens={tokens}
               />
+              <div
+                className="border-t pt-2.5"
+                style={{ borderColor: hexToRgba(tokens.outline, 0.4) }}
+              >
+                <StepperRow
+                  label="代休の初期値（〇日）"
+                  value={initialComp}
+                  min={0}
+                  max={999}
+                  onChange={setInitialComp}
+                  tokens={tokens}
+                />
+                <p
+                  className="tabular-nums mt-1 text-right text-[11px] font-semibold"
+                  style={{ color: tokens.textSecondary }}
+                >
+                  現在の計算後 代休残：{compLeaveBalance - (settings.initialCompLeaveDays ?? 0) + initialComp}日
+                </p>
+              </div>
             </div>
 
             <button
               type="button"
-              onClick={() => onSaveRemaining(fullDays, count35, count45)}
+              onClick={() => onSaveRemaining(fullDays, count35, count45, initialComp)}
               className="flex min-h-[48px] w-full items-center justify-center font-extrabold transition active:scale-[0.98]"
               style={{
                 backgroundColor: tokens.primary,
@@ -838,6 +959,469 @@ export const SettingsScreen: React.FC<SettingsScreenProps> = ({
               <Upload className="h-4 w-4" style={{ color: tokens.primary }} />
               <span>バックアップから復元する（JSON読み込み）</span>
             </button>
+          </div>
+        </ThemedCard>
+
+        {/* Section 5: Company Calendar Settings */}
+        <ThemedCard tokens={tokens}>
+          <div className="space-y-3 p-4">
+            <div className="flex items-center gap-2">
+              <CalendarDays className="h-4 w-4" style={{ color: tokens.primary }} />
+              <h2 className="text-sm font-extrabold" style={{ color: tokens.textPrimary }}>
+                5. 会社カレンダー設定
+              </h2>
+            </div>
+            <p className="text-xs leading-relaxed" style={{ color: tokens.textSecondary }}>
+              土曜出勤日や夏季・冬季休暇などの会社休日を設定できます。日曜・国民の祝日は常に休日として扱われ、会社休日と重なる日は両方併記されます。
+            </p>
+
+            <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setCalFormError(null);
+                  setCalAddMode((m) => (m === 'workday' ? 'none' : 'workday'));
+                }}
+                className="flex min-h-[44px] items-center justify-center gap-1.5 border px-3 text-xs font-bold transition active:scale-[0.98]"
+                style={{
+                  backgroundColor:
+                    calAddMode === 'workday' ? tokens.primaryContainer : tokens.subBoxBackground,
+                  borderColor: calAddMode === 'workday' ? tokens.primary : tokens.outline,
+                  color: calAddMode === 'workday' ? tokens.onPrimaryContainer : tokens.textPrimary,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                <Plus className="h-4 w-4" />
+                <span>出勤日を追加（単発）</span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setCalFormError(null);
+                  setCalAddMode((m) => (m === 'holidayRange' ? 'none' : 'holidayRange'));
+                }}
+                className="flex min-h-[44px] items-center justify-center gap-1.5 border px-3 text-xs font-bold transition active:scale-[0.98]"
+                style={{
+                  backgroundColor:
+                    calAddMode === 'holidayRange'
+                      ? tokens.primaryContainer
+                      : tokens.subBoxBackground,
+                  borderColor: calAddMode === 'holidayRange' ? tokens.primary : tokens.outline,
+                  color:
+                    calAddMode === 'holidayRange'
+                      ? tokens.onPrimaryContainer
+                      : tokens.textPrimary,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                <Plus className="h-4 w-4" />
+                <span>連休・会社休日を一括追加</span>
+              </button>
+            </div>
+
+            {calAddMode === 'workday' && (
+              <div
+                className="space-y-2.5 border p-3"
+                style={{
+                  backgroundColor: tokens.subBoxBackground,
+                  borderColor: tokens.primary,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                  <label className="space-y-1 text-[11px] font-bold">
+                    <span style={{ color: tokens.textSecondary }}>日付</span>
+                    <input
+                      type="date"
+                      value={workdayDate}
+                      onChange={(e) => setWorkdayDate(e.target.value)}
+                      className="tabular-nums min-h-[44px] w-full border px-2.5 text-base outline-none"
+                      style={{
+                        backgroundColor: tokens.surface,
+                        borderColor: tokens.outline,
+                        color: tokens.textPrimary,
+                        borderRadius: `${tokens.btnRadiusPx}px`,
+                      }}
+                    />
+                  </label>
+                  <label className="space-y-1 text-[11px] font-bold">
+                    <span style={{ color: tokens.textSecondary }}>ラベル</span>
+                    <input
+                      type="text"
+                      value={workdayLabel}
+                      onChange={(e) => setWorkdayLabel(e.target.value)}
+                      placeholder="例：土曜出勤"
+                      className="min-h-[44px] w-full border px-2.5 text-base outline-none"
+                      style={{
+                        backgroundColor: tokens.surface,
+                        borderColor: tokens.outline,
+                        color: tokens.textPrimary,
+                        borderRadius: `${tokens.btnRadiusPx}px`,
+                      }}
+                    />
+                  </label>
+                </div>
+                {calFormError && (
+                  <p className="text-xs font-bold" style={{ color: tokens.error }}>
+                    {calFormError}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={handleAddSingleWorkday}
+                  className="min-h-[44px] w-full text-xs font-extrabold"
+                  style={{
+                    backgroundColor: tokens.primary,
+                    color: tokens.primaryTextOnPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                >
+                  出勤日を登録
+                </button>
+              </div>
+            )}
+
+            {calAddMode === 'holidayRange' && (
+              <div
+                className="space-y-2.5 border p-3"
+                style={{
+                  backgroundColor: tokens.subBoxBackground,
+                  borderColor: tokens.primary,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                <div className="grid grid-cols-2 gap-2">
+                  <label className="space-y-1 text-[11px] font-bold">
+                    <span style={{ color: tokens.textSecondary }}>開始日</span>
+                    <input
+                      type="date"
+                      value={rangeStart}
+                      onChange={(e) => setRangeStart(e.target.value)}
+                      className="tabular-nums min-h-[44px] w-full border px-2 text-base outline-none"
+                      style={{
+                        backgroundColor: tokens.surface,
+                        borderColor: tokens.outline,
+                        color: tokens.textPrimary,
+                        borderRadius: `${tokens.btnRadiusPx}px`,
+                      }}
+                    />
+                  </label>
+                  <label className="space-y-1 text-[11px] font-bold">
+                    <span style={{ color: tokens.textSecondary }}>終了日</span>
+                    <input
+                      type="date"
+                      value={rangeEnd}
+                      onChange={(e) => setRangeEnd(e.target.value)}
+                      className="tabular-nums min-h-[44px] w-full border px-2 text-base outline-none"
+                      style={{
+                        backgroundColor: tokens.surface,
+                        borderColor: tokens.outline,
+                        color: tokens.textPrimary,
+                        borderRadius: `${tokens.btnRadiusPx}px`,
+                      }}
+                    />
+                  </label>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5">
+                  {['冬季休暇', '夏季休暇', 'GW', '年末年始'].map((preset) => (
+                    <button
+                      key={preset}
+                      type="button"
+                      onClick={() => setRangeLabel(preset)}
+                      className="min-h-[32px] border px-2.5 text-[11px] font-bold"
+                      style={{
+                        backgroundColor:
+                          rangeLabel === preset ? tokens.primary : tokens.surface,
+                        borderColor:
+                          rangeLabel === preset ? tokens.primary : tokens.outline,
+                        color:
+                          rangeLabel === preset
+                            ? tokens.primaryTextOnPrimary
+                            : tokens.textPrimary,
+                        borderRadius: '6px',
+                      }}
+                    >
+                      {preset}
+                    </button>
+                  ))}
+                </div>
+
+                <input
+                  type="text"
+                  value={rangeLabel}
+                  onChange={(e) => setRangeLabel(e.target.value)}
+                  placeholder="休日名（例：冬季休暇）"
+                  className="min-h-[44px] w-full border px-2.5 text-base outline-none"
+                  style={{
+                    backgroundColor: tokens.surface,
+                    borderColor: tokens.outline,
+                    color: tokens.textPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                />
+                {calFormError && (
+                  <p className="text-xs font-bold" style={{ color: tokens.error }}>
+                    {calFormError}
+                  </p>
+                )}
+                <button
+                  type="button"
+                  onClick={handleAddHolidayRange}
+                  className="min-h-[44px] w-full text-xs font-extrabold"
+                  style={{
+                    backgroundColor: tokens.primary,
+                    color: tokens.primaryTextOnPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                >
+                  連休を一括登録（{enumerateDateRange(rangeStart, rangeEnd).length}日間）
+                </button>
+              </div>
+            )}
+
+            {/* Grouped List */}
+            {groupedCalendarRanges.length === 0 ? (
+              <p className="py-2 text-center text-xs" style={{ color: tokens.textSecondary }}>
+                登録されている会社カレンダー設定はありません
+              </p>
+            ) : (
+              <div className="space-y-2 pt-1">
+                {groupedCalendarRanges.map((group) => {
+                  const isEditing = editingGroupId === group.id;
+                  const rangeLabelText =
+                    group.startDate === group.endDate
+                      ? formatShortDateWithWeekday(group.startDate)
+                      : `${formatShortDateWithWeekday(group.startDate)}〜${formatShortDateWithWeekday(group.endDate)}（${group.dayCount}日間）`;
+                  return (
+                    <div
+                      key={group.id}
+                      className="space-y-1.5 border p-2.5 text-xs"
+                      style={{
+                        backgroundColor: tokens.subBoxBackground,
+                        borderColor: tokens.outline,
+                        borderRadius: `${tokens.btnRadiusPx}px`,
+                      }}
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span
+                              className="px-1.5 py-0.5 text-[10px] font-bold"
+                              style={{
+                                backgroundColor:
+                                  group.overrideType === 'WORKDAY'
+                                    ? hexToRgba(tokens.primary, 0.2)
+                                    : hexToRgba('#F59E0B', 0.2),
+                                color:
+                                  group.overrideType === 'WORKDAY'
+                                    ? tokens.primary
+                                    : '#B45309',
+                                borderRadius: '4px',
+                              }}
+                            >
+                              {group.overrideType === 'WORKDAY' ? '出勤' : '会社休'}
+                            </span>
+                            <span className="font-extrabold" style={{ color: tokens.textPrimary }}>
+                              {group.label}
+                            </span>
+                            {group.source === 'ICS_IMPORT' && (
+                              <span
+                                className="px-1 py-0.5 text-[9px] font-bold"
+                                style={{
+                                  backgroundColor: tokens.surfaceVariant,
+                                  color: tokens.textSecondary,
+                                  borderRadius: '4px',
+                                }}
+                              >
+                                .ics
+                              </span>
+                            )}
+                          </div>
+                          <p className="tabular-nums text-[11px]" style={{ color: tokens.textSecondary }}>
+                            {rangeLabelText}
+                          </p>
+                          {group.overlappingHolidays.length > 0 && (
+                            <p
+                              className="tabular-nums text-[10px] font-semibold"
+                              style={{ color: tokens.error }}
+                            >
+                              重なる祝日：{group.overlappingHolidays.join('、')}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex shrink-0 items-center">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingGroupId(isEditing ? null : group.id);
+                              setEditingGroupLabel(group.label);
+                            }}
+                            className="flex h-9 w-9 items-center justify-center"
+                            style={{ color: tokens.textSecondary }}
+                            aria-label="ラベルを編集"
+                          >
+                            <Pencil className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRemoveCompanyCalendarDates(group.dates);
+                              onNotify(`「${group.label}」（${group.dayCount}日間）を削除しました`);
+                            }}
+                            className="flex h-9 w-9 items-center justify-center"
+                            style={{ color: tokens.error }}
+                            aria-label="削除"
+                          >
+                            <Trash2 className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {isEditing && (
+                        <div className="flex gap-1.5 pt-1">
+                          <input
+                            type="text"
+                            value={editingGroupLabel}
+                            onChange={(e) => setEditingGroupLabel(e.target.value)}
+                            className="min-h-[38px] min-w-0 flex-1 border px-2 text-base outline-none"
+                            style={{
+                              backgroundColor: tokens.surface,
+                              borderColor: tokens.primary,
+                              color: tokens.textPrimary,
+                              borderRadius: '6px',
+                            }}
+                          />
+                          <button
+                            type="button"
+                            onClick={() => handleSaveGroupLabel(group)}
+                            className="min-h-[38px] px-3 text-xs font-extrabold"
+                            style={{
+                              backgroundColor: tokens.primary,
+                              color: tokens.primaryTextOnPrimary,
+                              borderRadius: '6px',
+                            }}
+                          >
+                            保存
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        </ThemedCard>
+
+        {/* Section 6: Calendar Integration (.ics) */}
+        <ThemedCard tokens={tokens}>
+          <div className="space-y-3 p-4">
+            <h2 className="text-sm font-extrabold" style={{ color: tokens.textPrimary }}>
+              6. カレンダー連動（.ics 書き出し・読み込み）
+            </h2>
+            <p className="text-xs leading-relaxed" style={{ color: tokens.textSecondary }}>
+              今月度の記録や会社カレンダーを `.ics` 形式で書き出して、iPhoneカレンダーやGoogleカレンダーへ一括登録できます。また外部の `.ics` から出勤日・会社休日を取り込めます。
+            </p>
+
+            <button
+              type="button"
+              onClick={onExportMonthlyIcs}
+              className="flex min-h-[48px] w-full items-center justify-center gap-2 font-extrabold transition active:scale-[0.98]"
+              style={{
+                backgroundColor: tokens.primary,
+                color: tokens.primaryTextOnPrimary,
+                borderRadius: `${tokens.btnRadiusPx}px`,
+              }}
+            >
+              <Download className="h-4 w-4" />
+              <span>今月度の記録を .ics で書き出す</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={onExportCompanyCalendarIcs}
+              className="flex min-h-[48px] w-full items-center justify-center gap-2 border font-extrabold transition active:scale-[0.98]"
+              style={{
+                backgroundColor: tokens.subBoxBackground,
+                borderColor: tokens.primary,
+                color: tokens.primary,
+                borderRadius: `${tokens.btnRadiusPx}px`,
+              }}
+            >
+              <Download className="h-4 w-4" />
+              <span>会社カレンダー（出勤日・夏季／冬季休暇）を .ics で書き出す</span>
+            </button>
+
+            <div
+              className="space-y-2 border-t pt-3"
+              style={{ borderColor: hexToRgba(tokens.outline, 0.4) }}
+            >
+              <p className="text-xs font-bold" style={{ color: tokens.textPrimary }}>
+                .ics 読み込み判定キーワード（カンマ区切り）
+              </p>
+              <label className="block space-y-1 text-[11px] font-bold">
+                <span style={{ color: tokens.textSecondary }}>出勤日とみなす語句</span>
+                <input
+                  type="text"
+                  value={icsWorkKeywords}
+                  onChange={(e) => onChangeIcsKeywords(e.target.value, icsHolidayKeywords)}
+                  className="min-h-[44px] w-full border px-2.5 text-base outline-none"
+                  style={{
+                    backgroundColor: tokens.subBoxBackground,
+                    borderColor: tokens.outline,
+                    color: tokens.textPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                />
+              </label>
+              <label className="block space-y-1 text-[11px] font-bold">
+                <span style={{ color: tokens.textSecondary }}>会社休日とみなす語句</span>
+                <input
+                  type="text"
+                  value={icsHolidayKeywords}
+                  onChange={(e) => onChangeIcsKeywords(icsWorkKeywords, e.target.value)}
+                  className="min-h-[44px] w-full border px-2.5 text-base outline-none"
+                  style={{
+                    backgroundColor: tokens.subBoxBackground,
+                    borderColor: tokens.outline,
+                    color: tokens.textPrimary,
+                    borderRadius: `${tokens.btnRadiusPx}px`,
+                  }}
+                />
+              </label>
+
+              <input
+                ref={icsInputRef}
+                type="file"
+                accept=".ics,text/calendar"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (file) onImportCompanyCalendarIcsFile(file);
+                  e.target.value = '';
+                }}
+              />
+
+              <button
+                type="button"
+                onClick={() => icsInputRef.current?.click()}
+                className="flex min-h-[48px] w-full items-center justify-center gap-2 border font-extrabold transition active:scale-[0.98]"
+                style={{
+                  backgroundColor: tokens.subBoxBackground,
+                  borderColor: tokens.outline,
+                  color: tokens.textPrimary,
+                  borderRadius: `${tokens.btnRadiusPx}px`,
+                }}
+              >
+                <Upload className="h-4 w-4" style={{ color: tokens.primary }} />
+                <span>.ics ファイルから会社カレンダーを読み込む</span>
+              </button>
+              <p className="text-[10px] leading-relaxed" style={{ color: tokens.textSecondary }}>
+                ※本アプリが書き出した予定や、手動登録済みの日付は上書きせず保護されます。日曜・祝日は出勤日に変更されません。
+              </p>
+            </div>
           </div>
         </ThemedCard>
 

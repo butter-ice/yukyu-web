@@ -189,3 +189,185 @@ export function formatExportTimestamp(ms: number): string {
   const d = new Date(ms);
   return `${d.getFullYear()}/${pad2(d.getMonth() + 1)}/${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
 }
+
+export function formatShortDateWithWeekday(iso: string): string {
+  const parsed = parseIsoDate(iso);
+  if (!parsed) return iso;
+  const d = new Date(parsed.year, parsed.month - 1, parsed.day);
+  const weekday = WEEKDAYS_JA[d.getDay()];
+  return `${parsed.month}/${parsed.day}（${weekday}）`;
+}
+
+export function getWeekdayIndex(iso: string): number {
+  const parsed = parseIsoDate(iso);
+  if (!parsed) return 0;
+  return new Date(parsed.year, parsed.month - 1, parsed.day).getDay();
+}
+
+export function getWeekdayLabel(weekdayIndex: number): string {
+  return WEEKDAYS_JA[((weekdayIndex % 7) + 7) % 7];
+}
+
+// 有給・代休・休日出勤の定時プリセット
+export const PAID_LEAVE_TIME_PRESETS = {
+  FULL_DAY: { start: '08:30', end: '17:30' },
+  HOURS_3_5_AM: { start: '08:30', end: '12:00' },
+  HOURS_3_5_PM: { start: '13:50', end: '17:30' },
+  HOURS_4_5_AM: { start: '08:30', end: '13:50' },
+  HOURS_4_5_PM: { start: '12:50', end: '17:30' },
+  COMP_LEAVE: { start: '08:30', end: '17:30' },
+} as const;
+
+export type PaidLeaveSlotChoice =
+  | 'FULL_DAY'
+  | 'HOURS_3_5_AM'
+  | 'HOURS_3_5_PM'
+  | 'HOURS_4_5_AM'
+  | 'HOURS_4_5_PM';
+
+export function getPaidLeavePresetForChoice(choice: PaidLeaveSlotChoice): {
+  type: 'FULL_DAY' | 'HOURS_3_5' | 'HOURS_4_5';
+  start: string;
+  end: string;
+  period: 'AM' | 'PM' | null;
+  displayLabel: string;
+} {
+  switch (choice) {
+    case 'FULL_DAY':
+      return {
+        type: 'FULL_DAY',
+        start: '08:30',
+        end: '17:30',
+        period: null,
+        displayLabel: '1日有給',
+      };
+    case 'HOURS_3_5_AM':
+      return {
+        type: 'HOURS_3_5',
+        start: '08:30',
+        end: '12:00',
+        period: 'AM',
+        displayLabel: '3.5H（午前）',
+      };
+    case 'HOURS_3_5_PM':
+      return {
+        type: 'HOURS_3_5',
+        start: '13:50',
+        end: '17:30',
+        period: 'PM',
+        displayLabel: '3.5H（午後）',
+      };
+    case 'HOURS_4_5_AM':
+      return {
+        type: 'HOURS_4_5',
+        start: '08:30',
+        end: '13:50',
+        period: 'AM',
+        displayLabel: '4.5H（午前）',
+      };
+    case 'HOURS_4_5_PM':
+      return {
+        type: 'HOURS_4_5',
+        start: '12:50',
+        end: '17:30',
+        period: 'PM',
+        displayLabel: '4.5H（午後）',
+      };
+  }
+}
+
+export function getPaidLeavePeriodLabel(
+  type: string,
+  recordTime: string,
+  endTime: string,
+): '午前' | '午後' | null {
+  if (type === 'HOURS_3_5') {
+    if (recordTime === '08:30' && endTime === '12:00') return '午前';
+    if (recordTime === '13:50' && endTime === '17:30') return '午後';
+  }
+  if (type === 'HOURS_4_5') {
+    if (recordTime === '08:30' && endTime === '13:50') return '午前';
+    if (recordTime === '12:50' && endTime === '17:30') return '午後';
+  }
+  return null;
+}
+
+export function getHolidayWorkUnitPreset(
+  unit:
+    | 'FULL_DAY'
+    | 'HALF_3_5_AM'
+    | 'HALF_3_5_PM'
+    | 'HALF_4_5_AM'
+    | 'HALF_4_5_PM'
+    | 'CUSTOM_30M',
+): { label: string; shortLabel: string; start: string; end: string } {
+  switch (unit) {
+    case 'FULL_DAY':
+      return { label: '1日', shortLabel: '1日', start: '08:30', end: '17:30' };
+    case 'HALF_3_5_AM':
+      return { label: '3.5H午前', shortLabel: '3.5H午前', start: '08:30', end: '12:00' };
+    case 'HALF_3_5_PM':
+      return { label: '3.5H午後', shortLabel: '3.5H午後', start: '13:50', end: '17:30' };
+    case 'HALF_4_5_AM':
+      return { label: '4.5H午前', shortLabel: '4.5H午前', start: '08:30', end: '13:50' };
+    case 'HALF_4_5_PM':
+      return { label: '4.5H午後', shortLabel: '4.5H午後', start: '12:50', end: '17:30' };
+    case 'CUSTOM_30M':
+      return { label: '30分刻み', shortLabel: '自由入力', start: '08:30', end: '17:30' };
+  }
+}
+
+// 休日出勤・自由入力用の30分刻み選択可能リスト（05:00〜23:30）
+// - 12:00まで：:00 / :30
+// - 12:01〜12:49：休憩中のため除外
+// - 12:50〜14:50：12:50基準の:20 / :50（12:50, 13:20, 13:50, 14:20, 14:50）
+// - 14:51〜14:59：休憩中のため除外
+// - 15:00以降：:00 / :30
+export function buildValidWorkTimeOptions30m(): string[] {
+  const options: string[] = [];
+  // 05:00 (300) .. 12:00 (720)
+  for (let m = 5 * 60; m <= BREAK1_START; m += 30) {
+    options.push(minutesToHHmm(m));
+  }
+  // 12:50 (770) .. 14:50 (890)
+  for (let m = BREAK1_END; m <= BREAK2_START; m += 30) {
+    options.push(minutesToHHmm(m));
+  }
+  // 15:00 (900) .. 23:30 (1410)
+  for (let m = BREAK2_END; m <= 23 * 60 + 30; m += 30) {
+    options.push(minutesToHHmm(m));
+  }
+  return options;
+}
+
+export function roundToNearestValid30m(hhmm: string): string {
+  const options = buildValidWorkTimeOptions30m();
+  const min = parseHHmmToMinutes(hhmm);
+  if (min === null) return '08:30';
+  let best = options[0];
+  let bestDiff = Infinity;
+  for (const opt of options) {
+    const om = parseHHmmToMinutes(opt) ?? 0;
+    const diff = Math.abs(om - min);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      best = opt;
+    }
+  }
+  return best;
+}
+
+export function calculateHolidayWorkMinutes(startTime: string, endTime: string): number {
+  const start = parseHHmmToMinutes(startTime);
+  const end = parseHHmmToMinutes(endTime);
+  if (start === null || end === null || end <= start) return 0;
+  const rawDuration = end - start;
+  const overlap1 = Math.max(0, Math.min(end, BREAK1_END) - Math.max(start, BREAK1_START));
+  const overlap2 = Math.max(0, Math.min(end, BREAK2_END) - Math.max(start, BREAK2_START));
+  return Math.max(0, rawDuration - overlap1 - overlap2);
+}
+
+export function formatHoursDecimal1(minutes: number): string {
+  const hours = Math.max(0, minutes) / 60;
+  return `${hours.toFixed(1)}H`;
+}

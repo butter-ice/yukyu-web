@@ -13,12 +13,14 @@ import {
 interface DashboardHeroCardProps {
   settings: AppSettings;
   yearly: YearlySummary;
+  compLeaveBalance: number;
   tokens: ThemeTokens;
 }
 
 export const DashboardHeroCard: React.FC<DashboardHeroCardProps> = ({
   settings,
   yearly,
+  compLeaveBalance,
   tokens,
 }) => {
   const isEVA = tokens.themeStyle === 'EVA_WARNING';
@@ -117,25 +119,50 @@ export const DashboardHeroCard: React.FC<DashboardHeroCardProps> = ({
               1日は1日枠を優先消化（0日時は3.5H+4.5H）
             </p>
           </div>
-          <span
-            className="tabular-nums shrink-0 px-2.5 py-1 text-[11px] font-semibold"
-            style={{
-              backgroundColor: isSTD
-                ? 'rgba(255,255,255,0.16)'
-                : isMIKU
-                  ? 'rgba(57,197,187,0.2)'
-                  : tokens.subBoxBackground,
-              color: isMGA ? '#F7D358' : isMIKU ? '#39C5BB' : heroTextMain,
-              borderRadius: isEVA ? '3px' : isFF ? `${tokens.btnRadiusPx}px` : '9999px',
-              border: isEVA
-                ? `1px solid ${hasLowAlert ? '#E60012' : '#FF7A00'}`
-                : isMGA
-                  ? '1px solid rgba(247,211,88,0.45)'
-                  : undefined,
-            }}
-          >
-            毎年{settings.renewMonth}/{settings.renewDay}更新
-          </span>
+          <div className="flex shrink-0 flex-col items-end gap-1">
+            <span
+              className="tabular-nums shrink-0 px-2.5 py-0.5 text-[11px] font-semibold"
+              style={{
+                backgroundColor: isSTD
+                  ? 'rgba(255,255,255,0.16)'
+                  : isMIKU
+                    ? 'rgba(57,197,187,0.2)'
+                    : tokens.subBoxBackground,
+                color: isMGA ? '#F7D358' : isMIKU ? '#39C5BB' : heroTextMain,
+                borderRadius: isEVA ? '3px' : isFF ? `${tokens.btnRadiusPx}px` : '9999px',
+                border: isEVA
+                  ? `1px solid ${hasLowAlert ? '#E60012' : '#FF7A00'}`
+                  : isMGA
+                    ? '1px solid rgba(247,211,88,0.45)'
+                    : undefined,
+              }}
+            >
+              毎年{settings.renewMonth}/{settings.renewDay}更新
+            </span>
+            <span
+              className="tabular-nums shrink-0 px-2 py-0.5 text-[10px] font-bold"
+              style={{
+                backgroundColor:
+                  compLeaveBalance < 0
+                    ? 'rgba(239,68,68,0.28)'
+                    : isSTD
+                      ? 'rgba(255,255,255,0.14)'
+                      : tokens.subBoxBackground,
+                color:
+                  compLeaveBalance < 0
+                    ? '#FCA5A5'
+                    : isEVA
+                      ? '#C4B5FD'
+                      : isSTD || isMIKU || isMGA
+                        ? '#DDD6FE'
+                        : tokens.badges.COMP_LEAVE.fg,
+                borderRadius: isEVA ? '3px' : isFF ? `${tokens.btnRadiusPx}px` : '9999px',
+                border: `1px solid ${compLeaveBalance < 0 ? 'rgba(248,113,113,0.5)' : 'rgba(196,181,253,0.35)'}`,
+              }}
+            >
+              代休残: {compLeaveBalance}日
+            </span>
+          </div>
         </div>
 
         {/* 3 Slots Row */}

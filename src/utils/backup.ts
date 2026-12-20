@@ -1,14 +1,26 @@
 import {
   AppSettings,
+  CompanyCalendarDay,
   FfEditionId,
   HistoryRecord,
+  HolidayWorkUnit,
   LeaveRecordType,
   ParsedBackupData,
   ThemeStyleId,
   VALID_LEAVE_RECORD_TYPES,
 } from '../types';
+import { sanitizeCompanyCalendarDays } from './companyCalendar';
 import { formatExportTimestamp, pad2, parseHHmmToMinutes, parseIsoDate } from './dateTime';
 import { createDefaultSettings, sortHistoryRecords } from './leaveLogic';
+
+const VALID_HOLIDAY_WORK_UNITS: HolidayWorkUnit[] = [
+  'FULL_DAY',
+  'HALF_3_5_AM',
+  'HALF_3_5_PM',
+  'HALF_4_5_AM',
+  'HALF_4_5_PM',
+  'CUSTOM_30M',
+];
 
 const VALID_THEMES: ThemeStyleId[] = [
   'STANDARD',
@@ -38,7 +50,12 @@ const VALID_FF_EDITIONS: FfEditionId[] = [
   'FF16',
 ];
 
-export function buildBackupJson(settings: AppSettings, history: HistoryRecord[]): {
+export function buildBackupJson(
+  settings: AppSettings,
+  history: HistoryRecord[],
+  companyCalendarDays: CompanyCalendarDay[] = [],
+  calendarCollapsed = false,
+): {
   filename: string;
   jsonString: string;
 } {
@@ -50,13 +67,14 @@ export function buildBackupJson(settings: AppSettings, history: HistoryRecord[])
   const payload = {
     appTag: 'yukyu_techo_backup',
     appName: '有給手帳',
-    schemaVersion: 1,
+    schemaVersion: 2,
     exportedAt: formatExportTimestamp(millis),
     exportedAtMillis: millis,
     settings: {
       remainingFullDays: settings.remainingFullDays,
       remaining35Count: settings.remaining35Count,
       remaining45Count: settings.remaining45Count,
+      initialCompLeaveDays: settings.initialCompLeaveDays ?? 0,
       renewMonth: settings.renewMonth,
       renewDay: settings.renewDay,
       renewGrantFullDays: settings.renewGrantFullDays,
@@ -68,6 +86,8 @@ export function buildBackupJson(settings: AppSettings, history: HistoryRecord[])
       useCustomWallpaper: settings.useCustomWallpaper,
       wallpaperDarkness: Number(settings.wallpaperDarkness.toFixed(2)),
     },
+    calendarCollapsed,
+    companyCalendarDays,
     history: sorted.map((h) => ({
       recordDate: h.recordDate,
       recordTime: h.recordTime,
@@ -80,6 +100,11 @@ export function buildBackupJson(settings: AppSettings, history: HistoryRecord[])
       delta45Count: h.delta45Count,
       memo: h.memo,
       createdAt: h.createdAt,
+      ...(typeof h.grantCompLeave === 'boolean' ? { grantCompLeave: h.grantCompLeave } : {}),
+      ...(h.holidayWorkUnit ? { holidayWorkUnit: h.holidayWorkUnit } : {}),
+      ...(typeof h.holidayWorkMinutes === 'number'
+        ? { holidayWorkMinutes: h.holidayWorkMinutes }
+        : {}),
     })),
   };
 
@@ -111,6 +136,10 @@ function getExportTypeLabel(type: LeaveRecordType): string {
       return '外出（戻った）';
     case 'OUTING_PAIRED':
       return '外出';
+    case 'HOLIDAY_WORK':
+      return '休日出勤';
+    case 'COMP_LEAVE':
+      return '代休';
   }
 }
 
@@ -214,6 +243,20 @@ export function parseAndValidateBackup(rawText: string): ParsedBackupData | null
           ? h.createdAt
           : Date.now();
 
+      const grantCompLeave =
+        typeof h.grantCompLeave === 'boolean' ? h.grantCompLeave : undefined;
+      const holidayWorkUnit =
+        typeof h.holidayWorkUnit === 'string' &&
+        VALID_HOLIDAY_WORK_UNITS.includes(h.holidayWorkUnit as HolidayWorkUnit)
+          ? (h.holidayWorkUnit as HolidayWorkUnit)
+          : undefined;
+      const holidayWorkMinutes =
+        typeof h.holidayWorkMinutes === 'number' &&
+        Number.isFinite(h.holidayWorkMinutes) &&
+        h.holidayWorkMinutes >= 0
+          ? Math.floor(h.holidayWorkMinutes)
+          : undefined;
+
       parsedHistory.push({
         recordDate: h.recordDate,
         recordTime,
@@ -225,8 +268,15 @@ export function parseAndValidateBackup(rawText: string): ParsedBackupData | null
         delta45Count,
         memo,
         createdAt,
+        ...(grantCompLeave !== undefined ? { grantCompLeave } : {}),
+        ...(holidayWorkUnit !== undefined ? { holidayWorkUnit } : {}),
+        ...(holidayWorkMinutes !== undefined ? { holidayWorkMinutes } : {}),
       });
     }
+
+    const initialCompLeaveDays = isNonNegativeInt(s.initialCompLeaveDays)
+      ? s.initialCompLeaveDays
+      : 0;
 
     const defaults = createDefaultSettings();
     const settings: AppSettings = {
@@ -234,6 +284,7 @@ export function parseAndValidateBackup(rawText: string): ParsedBackupData | null
       remainingFullDays: s.remainingFullDays as number,
       remaining35Count: s.remaining35Count as number,
       remaining45Count: s.remaining45Count as number,
+      initialCompLeaveDays,
       renewMonth,
       renewDay,
       renewGrantFullDays: s.renewGrantFullDays as number,
@@ -246,6 +297,10 @@ export function parseAndValidateBackup(rawText: string): ParsedBackupData | null
       wallpaperDarkness,
       wallpaperUpdatedAt: Date.now(),
     };
+
+    const companyCalendarDays = sanitizeCompanyCalendarDays(root.companyCalendarDays);
+    const calendarCollapsed =
+      typeof root.calendarCollapsed === 'boolean' ? root.calendarCollapsed : false;
 
     const exportedAtMillis =
       typeof root.exportedAtMillis === 'number' && Number.isFinite(root.exportedAtMillis)
@@ -261,6 +316,8 @@ export function parseAndValidateBackup(rawText: string): ParsedBackupData | null
       exportedAtMillis,
       settings,
       history: parsedHistory,
+      companyCalendarDays,
+      calendarCollapsed,
     };
   } catch {
     return null;

@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { BarChart3, CalendarCheck2 } from 'lucide-react';
+import { BarChart3, CalendarCheck2, CalendarPlus } from 'lucide-react';
 import {
   AppSettings,
+  CompanyCalendarDay,
   FfEditionId,
   HistoryRecord,
+  HolidayWorkUnit,
   LeaveRecordType,
   ParsedBackupData,
   ThemeStyleId,
@@ -11,10 +13,29 @@ import {
 import { resolveThemeTokens } from './themes/themeTokens';
 import { buildBackupJson, parseAndValidateBackup } from './utils/backup';
 import {
+  buildCompanyCalendarIcs,
+  buildGoogleCalendarUrl,
+  buildMonthlyRecordsIcs,
+  parseCompanyCalendarIcs,
+  triggerTextFileDownload,
+} from './utils/calendarSync';
+import {
+  loadCalendarCollapsed,
+  loadCompanyCalendarDays,
+  loadIcsKeywords,
+  removeCompanyCalendarDates,
+  saveCalendarCollapsed,
+  saveCompanyCalendarDays,
+  saveIcsKeywords,
+  upsertCompanyCalendarDays,
+} from './utils/companyCalendar';
+import {
   calculateEarlyLeaveDeduction,
+  calculateHolidayWorkMinutes,
   calculateLateDeduction,
   calculateOutingDeduction,
   getTodayIso,
+  PAID_LEAVE_TIME_PRESETS,
 } from './utils/dateTime';
 import {
   clearWallpaperDataUrl,
@@ -34,13 +55,16 @@ import {
   applyHistoryEditLogic,
   buildManualRegisterMessage,
   checkAndApplyAutoRenewal,
+  computeCompLeaveBalance,
   computeConsumptionDelta,
   computeYearlySummary,
   createDefaultSettings,
+  getClosingPeriodForDate,
   performQuickStampLogic,
   reverseEntryFromSettings,
   sortHistoryRecords,
 } from './utils/leaveLogic';
+import { CompactMonthCalendar } from './components/CompactMonthCalendar';
 import { DashboardHeroCard } from './components/DashboardHeroCard';
 import {
   DatePickerModal,
@@ -71,6 +95,14 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<'record' | 'monthly'>('record');
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [selectedDate, setSelectedDate] = useState<string>(() => getTodayIso());
+  const [companyCalendarDays, setCompanyCalendarDays] = useState<CompanyCalendarDay[]>(() =>
+    loadCompanyCalendarDays(),
+  );
+  const [calendarCollapsed, setCalendarCollapsed] = useState<boolean>(() =>
+    loadCalendarCollapsed(),
+  );
+  const [icsKeywords, setIcsKeywords] = useState(() => loadIcsKeywords());
   const [osDark, setOsDark] = useState(() =>
     typeof window !== 'undefined'
       ? window.matchMedia('(prefers-color-scheme: dark)').matches
@@ -97,20 +129,26 @@ export default function App() {
   }>({ open: false, title: '時刻を選択', time: '09:00', onSelect: null });
 
   // Snackbar & MGA celebration
-  const [snackbar, setSnackbar] = useState<{ text: string; isError?: boolean; id: number } | null>(
-    null,
-  );
+  const [snackbar, setSnackbar] = useState<{
+    text: string;
+    isError?: boolean;
+    gcalUrl?: string;
+    id: number;
+  } | null>(null);
   const snackbarTimerRef = useRef<number | null>(null);
   const [mgaBurstKey, setMgaBurstKey] = useState(0);
 
-  const showSnackbar = useCallback((text: string, isError = false) => {
+  const showSnackbar = useCallback((text: string, isError = false, gcalUrl?: string) => {
     if (snackbarTimerRef.current) {
       window.clearTimeout(snackbarTimerRef.current);
     }
-    setSnackbar({ text, isError, id: Date.now() });
-    snackbarTimerRef.current = window.setTimeout(() => {
-      setSnackbar(null);
-    }, 3600);
+    setSnackbar({ text, isError, gcalUrl, id: Date.now() });
+    snackbarTimerRef.current = window.setTimeout(
+      () => {
+        setSnackbar(null);
+      },
+      gcalUrl ? 6200 : 3600,
+    );
   }, []);
 
   // OS Dark mode listener
@@ -208,6 +246,54 @@ export default function App() {
     () => computeYearlySummary(history, currentYear),
     [history, currentYear],
   );
+  const compLeaveBalance = useMemo(
+    () => computeCompLeaveBalance(settings, history),
+    [settings, history],
+  );
+
+  // Company calendar handlers
+  const handleToggleCalendarCollapsed = useCallback(() => {
+    setCalendarCollapsed((prev) => {
+      const next = !prev;
+      saveCalendarCollapsed(next);
+      return next;
+    });
+  }, []);
+
+  const handleUpsertCompanyCalendarDays = useCallback((days: CompanyCalendarDay[]) => {
+    setCompanyCalendarDays((prev) => {
+      const next = upsertCompanyCalendarDays(prev, days, false);
+      saveCompanyCalendarDays(next);
+      return next;
+    });
+  }, []);
+
+  const handleRemoveCompanyCalendarDates = useCallback((dates: string[]) => {
+    setCompanyCalendarDays((prev) => {
+      const next = removeCompanyCalendarDates(prev, dates);
+      saveCompanyCalendarDays(next);
+      return next;
+    });
+  }, []);
+
+  const handleUpdateCompanyCalendarGroupLabel = useCallback(
+    (dates: string[], newLabel: string) => {
+      const targetSet = new Set(dates);
+      setCompanyCalendarDays((prev) => {
+        const next = prev.map((d) =>
+          targetSet.has(d.date) ? { ...d, label: newLabel } : d,
+        );
+        saveCompanyCalendarDays(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleChangeIcsKeywords = useCallback((workKeywords: string, holidayKeywords: string) => {
+    setIcsKeywords({ workKeywords, holidayKeywords });
+    saveIcsKeywords(workKeywords, holidayKeywords);
+  }, []);
 
   // Manual register handler
   const handleRegister = useCallback(
@@ -217,8 +303,20 @@ export default function App() {
       startTime: string;
       endTime: string;
       memo: string;
+      grantCompLeave?: boolean;
+      holidayWorkUnit?: HolidayWorkUnit;
+      holidayWorkMinutes?: number;
     }): boolean => {
-      const { date, type, startTime, endTime, memo } = params;
+      const {
+        date,
+        type,
+        startTime,
+        endTime,
+        memo,
+        grantCompLeave,
+        holidayWorkUnit,
+        holidayWorkMinutes,
+      } = params;
       const deltaRes = computeConsumptionDelta(
         settings.remainingFullDays,
         settings.remaining35Count,
@@ -234,6 +332,9 @@ export default function App() {
       let recTime = '';
       let recEnd = '';
       let deduction = 0;
+      let resolvedGrantComp: boolean | undefined = undefined;
+      let resolvedHwUnit: HolidayWorkUnit | undefined = undefined;
+      let resolvedHwMinutes: number | undefined = undefined;
 
       if (type === 'OUTING_PAIRED') {
         recTime = startTime;
@@ -245,6 +346,25 @@ export default function App() {
       } else if (type === 'EARLY_LEAVE') {
         recTime = startTime;
         deduction = calculateEarlyLeaveDeduction(startTime);
+      } else if (type === 'FULL_DAY') {
+        recTime = startTime || PAID_LEAVE_TIME_PRESETS.FULL_DAY.start;
+        recEnd = endTime || PAID_LEAVE_TIME_PRESETS.FULL_DAY.end;
+      } else if (type === 'HOURS_3_5' || type === 'HOURS_4_5') {
+        recTime = startTime;
+        recEnd = endTime;
+      } else if (type === 'HOLIDAY_WORK') {
+        recTime = startTime;
+        recEnd = endTime;
+        resolvedHwUnit = holidayWorkUnit ?? 'FULL_DAY';
+        resolvedHwMinutes =
+          typeof holidayWorkMinutes === 'number'
+            ? holidayWorkMinutes
+            : calculateHolidayWorkMinutes(startTime, endTime);
+        resolvedGrantComp =
+          typeof grantCompLeave === 'boolean' ? grantCompLeave : resolvedHwMinutes >= 480;
+      } else if (type === 'COMP_LEAVE') {
+        recTime = PAID_LEAVE_TIME_PRESETS.COMP_LEAVE.start;
+        recEnd = PAID_LEAVE_TIME_PRESETS.COMP_LEAVE.end;
       }
 
       const nextSettings = applyDeltaToSettings(
@@ -265,6 +385,9 @@ export default function App() {
         delta45Count: deltaRes.delta45Count,
         memo: memo.trim(),
         createdAt: Date.now(),
+        ...(resolvedGrantComp !== undefined ? { grantCompLeave: resolvedGrantComp } : {}),
+        ...(resolvedHwUnit !== undefined ? { holidayWorkUnit: resolvedHwUnit } : {}),
+        ...(resolvedHwMinutes !== undefined ? { holidayWorkMinutes: resolvedHwMinutes } : {}),
       };
 
       const isMga = settings.themeStyle === 'MRS_GREEN_APPLE';
@@ -275,7 +398,13 @@ export default function App() {
         recEnd,
         deduction,
         isMga,
+        {
+          grantCompLeave: resolvedGrantComp,
+          holidayWorkMinutes: resolvedHwMinutes,
+        },
       );
+
+      const previewGcalUrl = buildGoogleCalendarUrl({ ...newRec, id: 0 });
 
       setSettings(nextSettings);
       void saveSettings(nextSettings);
@@ -284,7 +413,7 @@ export default function App() {
       });
 
       if (isMga) setMgaBurstKey((k) => k + 1);
-      showSnackbar(msg);
+      showSnackbar(msg, false, previewGcalUrl);
       return true;
     },
     [settings, showSnackbar],
@@ -301,14 +430,16 @@ export default function App() {
           sortHistoryRecords(prev.map((h) => (h.id === updated.id ? updated : h))),
         );
         void updateHistoryRecord(updated);
+        if (isMga) setMgaBurstKey((k) => k + 1);
+        showSnackbar(res.message, false, buildGoogleCalendarUrl(updated));
       } else {
         const insertedPayload = res.record as Omit<HistoryRecord, 'id'>;
         void insertHistoryRecord(insertedPayload).then((inserted) => {
           setHistory((prev) => sortHistoryRecords([inserted, ...prev]));
         });
+        if (isMga) setMgaBurstKey((k) => k + 1);
+        showSnackbar(res.message, false, buildGoogleCalendarUrl({ ...insertedPayload, id: 0 }));
       }
-      if (isMga) setMgaBurstKey((k) => k + 1);
-      showSnackbar(res.message);
     },
     [history, settings.themeStyle, showSnackbar],
   );
@@ -323,6 +454,8 @@ export default function App() {
         newStartTime: string;
         newEndTime: string;
         newMemo: string;
+        newGrantCompLeave?: boolean;
+        newHolidayWorkUnit?: HolidayWorkUnit;
       },
     ) => {
       const res = applyHistoryEditLogic(existing, settings, params);
@@ -360,16 +493,19 @@ export default function App() {
 
   // Settings handlers
   const handleSaveRemaining = useCallback(
-    (full: number, c35: number, c45: number) => {
+    (full: number, c35: number, c45: number, initialComp: number) => {
       const next: AppSettings = {
         ...settings,
         remainingFullDays: full,
         remaining35Count: c35,
         remaining45Count: c45,
+        initialCompLeaveDays: initialComp,
       };
       setSettings(next);
       void saveSettings(next);
-      showSnackbar(`残数を「1日: ${full}日 / 3.5H: ${c35}回 / 4.5H: ${c45}回」に更新しました`);
+      showSnackbar(
+        `残数を更新しました（1日:${full} / 3.5H:${c35} / 4.5H:${c45} / 代休初期:${initialComp}）`,
+      );
     },
     [settings, showSnackbar],
   );
@@ -477,18 +613,15 @@ export default function App() {
   }, [settings, showSnackbar]);
 
   const handleExportBackup = useCallback(() => {
-    const { filename, jsonString } = buildBackupJson(settings, history);
-    const blob = new Blob([jsonString], { type: 'application/json;charset=utf-8' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = filename;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    const { filename, jsonString } = buildBackupJson(
+      settings,
+      history,
+      companyCalendarDays,
+      calendarCollapsed,
+    );
+    triggerTextFileDownload(filename, jsonString, 'application/json;charset=utf-8');
     showSnackbar(`バックアップを書き出しました（${filename}）`);
-  }, [settings, history, showSnackbar]);
+  }, [settings, history, companyCalendarDays, calendarCollapsed, showSnackbar]);
 
   const handleImportBackupFile = useCallback(async (file: File) => {
     try {
@@ -509,10 +642,52 @@ export default function App() {
       const restoredHistory = await replaceAllData(backup.settings, backup.history);
       setSettings(backup.settings);
       setHistory(restoredHistory);
+      setCompanyCalendarDays(backup.companyCalendarDays);
+      saveCompanyCalendarDays(backup.companyCalendarDays);
+      setCalendarCollapsed(backup.calendarCollapsed);
+      saveCalendarCollapsed(backup.calendarCollapsed);
       setPendingBackup(null);
       showSnackbar('バックアップからデータを復元しました');
     },
     [showSnackbar],
+  );
+
+  // Calendar .ics handlers
+  const handleExportMonthlyIcs = useCallback(() => {
+    const period = getClosingPeriodForDate(getTodayIso());
+    const { filename, content } = buildMonthlyRecordsIcs(history, period);
+    triggerTextFileDownload(filename, content, 'text/calendar;charset=utf-8');
+    showSnackbar(`${period.year}年${period.month}月度の記録を書き出しました（${filename}）`);
+  }, [history, showSnackbar]);
+
+  const handleExportCompanyCalendarIcs = useCallback(() => {
+    if (companyCalendarDays.length === 0) {
+      showSnackbar('書き出す会社カレンダー設定がありません', true);
+      return;
+    }
+    const { filename, content } = buildCompanyCalendarIcs(companyCalendarDays);
+    triggerTextFileDownload(filename, content, 'text/calendar;charset=utf-8');
+    showSnackbar(`会社カレンダーを書き出しました（${filename}）`);
+  }, [companyCalendarDays, showSnackbar]);
+
+  const handleImportCompanyCalendarIcsFile = useCallback(
+    async (file: File) => {
+      try {
+        const text = await file.text();
+        const result = parseCompanyCalendarIcs(text, companyCalendarDays, {
+          work: icsKeywords.workKeywords.split(','),
+          holiday: icsKeywords.holidayKeywords.split(','),
+        });
+        setCompanyCalendarDays(result.updated);
+        saveCompanyCalendarDays(result.updated);
+        showSnackbar(
+          `.ics を読み込みました（反映: ${result.addedCount}日分 / スキップ: ${result.skippedCount}件）`,
+        );
+      } catch {
+        showSnackbar('.ics ファイルの読み込みに失敗しました', true);
+      }
+    },
+    [companyCalendarDays, icsKeywords, showSnackbar],
   );
 
   const openDatePicker = useCallback(
@@ -550,6 +725,10 @@ export default function App() {
         {isSettingsOpen ? (
           <SettingsScreen
             settings={settings}
+            compLeaveBalance={compLeaveBalance}
+            companyCalendarDays={companyCalendarDays}
+            icsWorkKeywords={icsKeywords.workKeywords}
+            icsHolidayKeywords={icsKeywords.holidayKeywords}
             wallpaperUrl={wallpaperUrl}
             tokens={tokens}
             onBack={() => setIsSettingsOpen(false)}
@@ -564,6 +743,14 @@ export default function App() {
             onClearWallpaper={handleClearWallpaper}
             onExportBackup={handleExportBackup}
             onImportBackupFile={handleImportBackupFile}
+            onUpsertCompanyCalendarDays={handleUpsertCompanyCalendarDays}
+            onRemoveCompanyCalendarDates={handleRemoveCompanyCalendarDates}
+            onUpdateCompanyCalendarGroupLabel={handleUpdateCompanyCalendarGroupLabel}
+            onExportMonthlyIcs={handleExportMonthlyIcs}
+            onExportCompanyCalendarIcs={handleExportCompanyCalendarIcs}
+            onImportCompanyCalendarIcsFile={handleImportCompanyCalendarIcsFile}
+            onChangeIcsKeywords={handleChangeIcsKeywords}
+            onNotify={showSnackbar}
           />
         ) : (
           <div className="flex min-h-screen flex-col min-[840px]:flex-row">
@@ -622,6 +809,7 @@ export default function App() {
                       <DashboardHeroCard
                         settings={settings}
                         yearly={yearlySummary}
+                        compLeaveBalance={compLeaveBalance}
                         tokens={tokens}
                       />
                       <QuickStampCard
@@ -629,8 +817,23 @@ export default function App() {
                         tokens={tokens}
                         onQuickStamp={handleQuickStamp}
                       />
+                      <CompactMonthCalendar
+                        selectedDate={selectedDate}
+                        onSelectDate={setSelectedDate}
+                        companyCalendarDays={companyCalendarDays}
+                        history={history}
+                        collapsed={calendarCollapsed}
+                        onToggleCollapsed={handleToggleCalendarCollapsed}
+                        onUpsertCalendarDays={handleUpsertCompanyCalendarDays}
+                        onRemoveCalendarDates={handleRemoveCompanyCalendarDates}
+                        onNotify={showSnackbar}
+                        tokens={tokens}
+                      />
                       <QuickInputCard
                         settings={settings}
+                        compLeaveBalance={compLeaveBalance}
+                        selectedDate={selectedDate}
+                        onChangeSelectedDate={setSelectedDate}
                         tokens={tokens}
                         onRegister={handleRegister}
                         onOpenDatePicker={openDatePicker}
@@ -711,7 +914,7 @@ export default function App() {
       {snackbar && (
         <div
           key={snackbar.id}
-          className="animate-snackbar fixed left-4 right-4 z-50 mx-auto max-w-md px-4 py-3 text-xs font-bold shadow-2xl"
+          className="animate-snackbar fixed left-4 right-4 z-50 mx-auto flex max-w-md flex-wrap items-center justify-between gap-2 px-4 py-3 text-xs font-bold shadow-2xl"
           style={{
             bottom: isSettingsOpen
               ? 'max(20px, env(safe-area-inset-bottom, 0px))'
@@ -723,7 +926,23 @@ export default function App() {
           }}
           role="alert"
         >
-          {snackbar.text}
+          <span className="min-w-0 flex-1">{snackbar.text}</span>
+          {snackbar.gcalUrl && !snackbar.isError && (
+            <a
+              href={snackbar.gcalUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex min-h-[30px] shrink-0 items-center gap-1 px-2.5 py-1 text-[11px] font-extrabold transition active:scale-95"
+              style={{
+                backgroundColor: tokens.primary,
+                color: tokens.primaryTextOnPrimary,
+                borderRadius: '6px',
+              }}
+            >
+              <CalendarPlus className="h-3.5 w-3.5" />
+              <span>カレンダーに追加</span>
+            </a>
+          )}
         </div>
       )}
 

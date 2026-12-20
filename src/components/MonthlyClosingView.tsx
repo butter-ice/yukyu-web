@@ -2,7 +2,7 @@ import React, { useMemo, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { HistoryRecord } from '../types';
 import { ThemeTokens, hexToRgba } from '../themes/themeTokens';
-import { formatDurationJapanese, getTodayIso } from '../utils/dateTime';
+import { formatDurationJapanese, formatHoursDecimal1, getTodayIso } from '../utils/dateTime';
 import {
   computeMonthlySummary,
   formatMonthlyUsedSummary,
@@ -275,6 +275,31 @@ export const MonthlyClosingView: React.FC<MonthlyClosingViewProps> = ({
                 {summary.outingCount}回
                 {summary.outingUnpairedCount > 0 ? `（未完了 ${summary.outingUnpairedCount}件）` : ''} / 合計控除{' '}
                 {formatDurationJapanese(summary.outingDeductionMinutes)}
+              </span>
+            </div>
+
+            {/* Row 6: Holiday Work & Comp Leave */}
+            <div
+              className="flex items-center justify-between gap-2 py-2.5"
+              style={{ borderColor: hexToRgba(tokens.outline, 0.35) }}
+            >
+              <div className="flex items-center gap-2">
+                <span
+                  className="px-2 py-0.5 text-[11px] font-bold"
+                  style={{
+                    backgroundColor: tokens.badges.HOLIDAY_WORK.bg,
+                    color: tokens.badges.HOLIDAY_WORK.fg,
+                    borderRadius: badgeShape,
+                  }}
+                >
+                  休出
+                </span>
+                <span className="text-xs font-bold" style={{ color: tokens.textPrimary }}>
+                  休出・代休
+                </span>
+              </div>
+              <span className="tabular-nums text-right text-xs font-bold" style={{ color: tokens.textPrimary }}>
+                休出: {summary.holidayWorkCount}回（計 {formatHoursDecimal1(summary.holidayWorkMinutes)}） / 代休: {summary.compLeaveCount}日
               </span>
             </div>
 

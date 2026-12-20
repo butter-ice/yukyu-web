@@ -1,13 +1,17 @@
 import React from 'react';
-import { ClipboardList, Pencil, Trash2 } from 'lucide-react';
+import { CalendarPlus, ClipboardList, Pencil, Trash2 } from 'lucide-react';
 import { HistoryRecord } from '../types';
 import { ThemeTokens, hexToRgba } from '../themes/themeTokens';
+import { buildGoogleCalendarUrl } from '../utils/calendarSync';
 import {
+  calculateHolidayWorkMinutes,
   formatDurationJapanese,
   formatEarlyLeaveRoundedRange,
+  formatHoursDecimal1,
   formatJapaneseDate,
   formatLateRoundedRange,
   formatOutingRoundedRange,
+  getPaidLeavePeriodLabel,
 } from '../utils/dateTime';
 import { formatDeltaImpact, formatHistoryBadge } from '../utils/leaveLogic';
 import { ThemedCard } from './ThemeCanvasLayers';
@@ -81,6 +85,7 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
           {records.map((rec) => {
             const badgeStyle = tokens.badges[rec.type];
             const badgeText = formatHistoryBadge(rec);
+            const periodLabel = getPaidLeavePeriodLabel(rec.type, rec.recordTime, rec.endTime);
 
             let timeDisplay = '';
             if (rec.type === 'OUTING_PAIRED') {
@@ -93,6 +98,17 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
               timeDisplay = `出社 ${rec.recordTime}`;
             } else if (rec.type === 'EARLY_LEAVE') {
               timeDisplay = `退社 ${rec.recordTime}`;
+            } else if (rec.type === 'FULL_DAY' || rec.type === 'COMP_LEAVE') {
+              timeDisplay =
+                rec.recordTime && rec.endTime
+                  ? `${rec.recordTime} 〜 ${rec.endTime}`
+                  : '08:30 〜 17:30';
+            } else if (rec.type === 'HOURS_3_5' || rec.type === 'HOURS_4_5') {
+              if (rec.recordTime && rec.endTime) {
+                timeDisplay = `${rec.recordTime} 〜 ${rec.endTime}${periodLabel ? `（${periodLabel}）` : ''}`;
+              }
+            } else if (rec.type === 'HOLIDAY_WORK') {
+              timeDisplay = `${rec.recordTime || '08:30'} 〜 ${rec.endTime || '17:30'}`;
             }
 
             let deductionChip: string | null = null;
@@ -102,6 +118,14 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
               deductionChip = `控除 ${formatDurationJapanese(rec.deductionMinutes)}（${formatLateRoundedRange(rec.recordTime)}）`;
             } else if (rec.type === 'EARLY_LEAVE') {
               deductionChip = `控除 ${formatDurationJapanese(rec.deductionMinutes)}（${formatEarlyLeaveRoundedRange(rec.recordTime)}）`;
+            } else if (rec.type === 'HOLIDAY_WORK') {
+              const workMin =
+                typeof rec.holidayWorkMinutes === 'number'
+                  ? rec.holidayWorkMinutes
+                  : calculateHolidayWorkMinutes(rec.recordTime, rec.endTime);
+              deductionChip = `実働 ${formatHoursDecimal1(workMin)}${rec.grantCompLeave ? '・代休付与+1日' : '・代休なし'}`;
+            } else if (rec.type === 'COMP_LEAVE') {
+              deductionChip = '代休残 -1日';
             }
 
             const deltaText = formatDeltaImpact(rec);
@@ -116,9 +140,11 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                   ? tokens.primary
                   : tokens.textSecondary;
 
+            const showCalendarLink = rec.type !== 'AUTO_RENEWAL';
+
             return (
               <ThemedCard key={rec.id} tokens={tokens}>
-                <div className="flex items-center justify-between gap-2 px-3.5 py-3">
+                <div className="flex items-start justify-between gap-2 px-3.5 py-3">
                   <div className="min-w-0 flex-1 space-y-1.5">
                     {/* Top Row */}
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -159,7 +185,12 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                         <span
                           className="tabular-nums px-2 py-0.5 text-[11px] font-semibold"
                           style={{
-                            backgroundColor: hexToRgba(tokens.secondary, 0.14),
+                            backgroundColor:
+                              rec.type === 'HOLIDAY_WORK'
+                                ? hexToRgba('#F59E0B', 0.16)
+                                : rec.type === 'COMP_LEAVE'
+                                  ? hexToRgba('#8B5CF6', 0.16)
+                                  : hexToRgba(tokens.secondary, 0.14),
                             color: tokens.textPrimary,
                             borderRadius: '6px',
                           }}
@@ -184,6 +215,27 @@ export const HistorySection: React.FC<HistorySectionProps> = ({
                         </span>
                       )}
                     </div>
+
+                    {/* Google Calendar Link */}
+                    {showCalendarLink && (
+                      <div className="pt-0.5">
+                        <a
+                          href={buildGoogleCalendarUrl(rec)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex min-h-[28px] items-center gap-1 border px-2 py-0.5 text-[10px] font-bold transition active:scale-95"
+                          style={{
+                            backgroundColor: tokens.subBoxBackground,
+                            borderColor: tokens.outline,
+                            color: tokens.primary,
+                            borderRadius: '6px',
+                          }}
+                        >
+                          <CalendarPlus className="h-3 w-3" />
+                          <span>カレンダーに追加</span>
+                        </a>
+                      </div>
+                    )}
                   </div>
 
                   {/* Action Buttons (48px touch targets) */}
